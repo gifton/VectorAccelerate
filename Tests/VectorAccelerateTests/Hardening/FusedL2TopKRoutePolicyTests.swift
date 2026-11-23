@@ -56,6 +56,116 @@ final class FusedL2TopKRoutePolicyTests: XCTestCase {
         }
     }
 
+    // MARK: - The fused-only entry
+
+    /// `encode(into:)` dispatches the fused kernel and nothing else. Its only check on `k` used to be an
+    /// `assert`, which release builds drop: a release caller passing `k` above 8 got an inexact result with
+    /// no error. It now throws for a shape the fused route cannot serve, before touching the encoder.
+    func testEncodeThrowsWhenTheFusedRouteCannotServe() async throws {
+        try await ShippedKernelContexts.forEach { context, library in
+            let kernel = try await FusedL2TopKKernel(context: context)
+            let device = context.device.rawDevice
+            let exact = try KNNExactCase(
+                fixture: .exactIntegers(queryCount: 5, datasetCount: 150, dimension: 64, selfJoin: false, seed: 11),
+                device: device)
+            let queries = exact.queries, dataset = exact.dataset
+
+            // k = 9 at 64 dimensions: one past the fused route's k.
+            let refusedSlots = 5 * 9
+            let refusedIndices = try KNNBuffers.filled(UInt32(0xDEAD_BEEF), count: refusedSlots, device: device)
+            let refusedDistances = try KNNBuffers.filled(Float(12345), count: refusedSlots, device: device)
+            let refused = try exact.parameters(k: 9)
+            do {
+                try await context.executeAndWait { _, encoder in
+                    try kernel.encode(
+                        into: encoder, queries: queries, dataset: dataset,
+                        outputIndices: refusedIndices, outputDistances: refusedDistances, parameters: refused)
+                }
+                XCTFail("\(library): encode must throw for k 9")
+            } catch let IndexError.invalidInput(message) {
+                XCTAssertTrue(message.contains("k 9"), "\(library): \(message)")
+            }
+            XCTAssertEqual(KNNBuffers.read(refusedIndices, as: UInt32.self, count: refusedSlots),
+                           [UInt32](repeating: 0xDEAD_BEEF, count: refusedSlots), "\(library): nothing may be written")
+            XCTAssertEqual(KNNBuffers.read(refusedDistances, as: Float.self, count: refusedSlots),
+                           [Float](repeating: 12345, count: refusedSlots), "\(library): nothing may be written")
+
+            // Control: k = 8 is served, into the caller's buffers and no further.
+            let slots = 5 * 8
+            let indices = try KNNBuffers.filled(UInt32(0xDEAD_BEEF), count: slots + 2, device: device)
+            let distances = try KNNBuffers.filled(Float(12345), count: slots + 2, device: device)
+            let served = try exact.parameters(k: 8)
+            try await context.executeAndWait { _, encoder in
+                try kernel.encode(
+                    into: encoder, queries: queries, dataset: dataset,
+                    outputIndices: indices, outputDistances: distances, parameters: served)
+            }
+            let expected = KNNReference.flatTopK(exact.sortedRows, k: 8)
+            KNNAssert.same(KNNBuffers.read(indices, as: UInt32.self, count: slots), expected.indices,
+                           k: 8, "\(library): indices")
+            KNNAssert.same(KNNBuffers.read(distances, as: Float.self, count: slots).map(\.bitPattern),
+                           expected.distances.map(\.bitPattern), k: 8, "\(library): distance bit patterns")
+            XCTAssertEqual(Array(KNNBuffers.read(indices, as: UInt32.self, count: slots + 2).suffix(2)),
+                           [0xDEAD_BEEF, 0xDEAD_BEEF], "\(library): index canaries")
+            XCTAssertEqual(Array(KNNBuffers.read(distances, as: Float.self, count: slots + 2).suffix(2)),
+                           [12345, 12345], "\(library): distance canaries")
+        }
+    }
+
+    // MARK: - Indices only (work order item 3.2, the fused site)
+    //
+    // `fused_l2_topk` declares `result_distances` at buffer index 3. A caller that wanted indices only left
+    // it unbound and relied on the shader's null test, which Metal API validation does not accept: the
+    // process aborts with "missing Buffer binding at index 3 for result_distances[0]". Validation is on by
+    // default when an app runs from Xcode in a debug configuration.
+    //
+    // The two tests below pass with or without the fix when validation is off. Their claim, that a buffer
+    // is bound, is exercised by running them under MTL_DEBUG_LAYER=1, where the unfixed code aborts.
+
+    /// `encode(into:)` with `outputDistances: nil`.
+    func testEncodeWithNilDistancesBindsScratch() async throws {
+        try await ShippedKernelContexts.forEach { context, library in
+            let kernel = try await FusedL2TopKKernel(context: context)
+            let device = context.device.rawDevice
+            let exact = try KNNExactCase(
+                fixture: .exactIntegers(queryCount: 5, datasetCount: 150, dimension: 64, selfJoin: false, seed: 13),
+                device: device)
+            let queries = exact.queries, dataset = exact.dataset
+
+            let slots = 5 * 8
+            let indices = try KNNBuffers.filled(UInt32(0xDEAD_BEEF), count: slots + 2, device: device)
+            let parameters = try exact.parameters(k: 8)
+            try await context.executeAndWait { _, encoder in
+                try kernel.encode(
+                    into: encoder, queries: queries, dataset: dataset,
+                    outputIndices: indices, outputDistances: nil, parameters: parameters)
+            }
+
+            KNNAssert.same(KNNBuffers.read(indices, as: UInt32.self, count: slots),
+                           KNNReference.flatTopK(exact.sortedRows, k: 8).indices, k: 8, "\(library): indices")
+            XCTAssertEqual(Array(KNNBuffers.read(indices, as: UInt32.self, count: slots + 2).suffix(2)),
+                           [0xDEAD_BEEF, 0xDEAD_BEEF], "\(library): index canaries")
+        }
+    }
+
+    /// `execute` on the fused route with `includeDistances: false`.
+    func testFusedRouteWithoutDistancesBindsDistances() async throws {
+        try await ShippedKernelContexts.forEach { context, library in
+            let kernel = try await FusedL2TopKKernel(context: context)
+            let exact = try KNNExactCase(
+                fixture: .exactIntegers(queryCount: 5, datasetCount: 150, dimension: 64, selfJoin: false, seed: 17),
+                device: context.device.rawDevice)
+
+            for k in [1, 8] {
+                let result = try await exact.assertExecuteMatchesReference(
+                    kernel: kernel, k: k, config: Metal4FusedL2Config(includeDistances: false),
+                    expectedRoute: .fused, "\(library), k \(k), indices only")
+                XCTAssertNil(result.distances, "\(library), k \(k)")
+                XCTAssertEqual(result.results(for: 0).count, k, "\(library), k \(k)")
+            }
+        }
+    }
+
     // MARK: - The merge kernel is required
 
     /// A library holding an empty kernel for every function `FusedL2TopKKernel` loads, with or without the

@@ -394,14 +394,30 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
 
     /// Encode fused L2 + Top-K into an existing encoder.
     ///
+    /// This entry dispatches the fused single-pass kernel and nothing else, so it serves only the shapes
+    /// `fusedRouteCanServe(dimension:k:)` accepts. For any other shape use `execute`, which routes to an
+    /// exact two-pass kernel route.
+    ///
     /// - Parameters:
     ///   - encoder: The compute command encoder
     ///   - queries: Query vectors buffer [numQueries × dimension]
     ///   - dataset: Dataset vectors buffer [numDataset × dimension]
     ///   - outputIndices: Output buffer for selected indices [numQueries × k]
-    ///   - outputDistances: Optional output buffer for distances [numQueries × k]
+    ///   - outputDistances: Output buffer for distances [numQueries × k], or nil for indices only.
+    ///     The shader declares this buffer, and Metal API validation aborts on a declared buffer that is
+    ///     left unbound, whatever the shader's own null test says. With nil the kernel therefore binds a
+    ///     scratch buffer of the same size, allocated for this call
+    ///     (`FusedL2TopKRoutePolicyTests.testEncodeWithNilDistancesBindsScratch`, run under
+    ///     `MTL_DEBUG_LAYER=1`).
+    ///     Unverified contract: that scratch buffer outlives the GPU work because the encoder's command
+    ///     buffer retains the resources it uses, which is what `makeCommandBuffer()` gives. A caller
+    ///     encoding into a command buffer made with `makeCommandBufferWithUnretainedReferences()` must
+    ///     pass a buffer here and keep it alive itself.
     ///   - parameters: Kernel parameters
     /// - Returns: Encoding result
+    /// - Throws: `IndexError.invalidInput` when the fused route cannot serve `parameters`, before the
+    ///   encoder is touched (`FusedL2TopKRoutePolicyTests.testEncodeThrowsWhenTheFusedRouteCannotServe`);
+    ///   `VectorError` when the scratch buffer cannot be allocated.
     @discardableResult
     public func encode(
         into encoder: any MTLComputeCommandEncoder,
@@ -410,11 +426,30 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
         outputIndices: any MTLBuffer,
         outputDistances: (any MTLBuffer)?,
         parameters: FusedL2TopKParameters
-    ) -> Metal4EncodingResult {
-        assert(
-            Int(parameters.k) <= FusedL2TopKParameters.fusedRouteMaxK,
-            "fused_l2_topk shader is only guaranteed correct for K <= \(FusedL2TopKParameters.fusedRouteMaxK). Use execute() for K > \(FusedL2TopKParameters.fusedRouteMaxK) (two-pass fallback)."
-        )
+    ) throws -> Metal4EncodingResult {
+        let dimension = Int(parameters.dimension)
+        let k = Int(parameters.k)
+        // This used to be an `assert` on `k` alone, which release builds drop: a release caller with a
+        // larger `k` got an inexact result and no error.
+        guard Self.fusedRouteCanServe(dimension: dimension, k: k) else {
+            throw IndexError.invalidInput(
+                message: "the fused route serves dimension <= \(FusedL2TopKParameters.fusedRouteMaxDimension) and k <= \(FusedL2TopKParameters.fusedRouteMaxK); got dimension \(dimension), k \(k). Use execute(), which routes other shapes to an exact two-pass kernel route."
+            )
+        }
+
+        // Everything that can fail happens before the encoder is touched.
+        let distancesBinding: any MTLBuffer
+        if let outputDistances {
+            distancesBinding = outputDistances
+        } else {
+            // Never read back, so it need not be CPU-visible.
+            let scratchBytes = Int(parameters.numQueries) * k * MemoryLayout<Float>.size
+            guard let scratch = context.device.rawDevice.makeBuffer(length: scratchBytes, options: .storageModePrivate) else {
+                throw VectorError.bufferAllocationFailed(size: scratchBytes)
+            }
+            scratch.label = "FusedL2TopK.distances.scratch"
+            distancesBinding = scratch
+        }
 
         encoder.setComputePipelineState(fusedPipeline)
         encoder.label = "FusedL2TopK (K=\(parameters.k))"
@@ -423,7 +458,7 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
         encoder.setBuffer(queries, offset: 0, index: 0)
         encoder.setBuffer(dataset, offset: 0, index: 1)
         encoder.setBuffer(outputIndices, offset: 0, index: 2)
-        encoder.setBuffer(outputDistances, offset: 0, index: 3)
+        encoder.setBuffer(distancesBinding, offset: 0, index: 3)
 
         // Bind parameters individually (matching Metal shader signature)
         var paramQ = parameters.numQueries
@@ -692,20 +727,19 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
         }
         indicesBuffer.label = "FusedL2TopK.indices"
 
-        let distancesBuffer: (any MTLBuffer)?
-        if config.includeDistances {
-            let distancesSize = numQueries * k * MemoryLayout<Float>.size
-            guard let buffer = device.makeBuffer(length: distancesSize, options: .storageModeShared) else {
-                throw VectorError.bufferAllocationFailed(size: distancesSize)
-            }
-            buffer.label = "FusedL2TopK.distances"
-            distancesBuffer = buffer
-        } else {
-            distancesBuffer = nil
+        // The fused shader declares a distances buffer, so one is always bound, whether or not the
+        // caller wants distances back: an unbound declared buffer aborts under Metal API validation
+        // (FusedL2TopKRoutePolicyTests.testFusedRouteWithoutDistancesBindsDistances, run under
+        // MTL_DEBUG_LAYER=1). It is full size, numQueries × k, so the shader cannot write past it, and
+        // this function holds it until the GPU work has finished.
+        let distancesSize = numQueries * k * MemoryLayout<Float>.size
+        guard let distancesBuffer = device.makeBuffer(length: distancesSize, options: .storageModeShared) else {
+            throw VectorError.bufferAllocationFailed(size: distancesSize)
         }
+        distancesBuffer.label = "FusedL2TopK.distances"
 
         try await context.executeAndWait { [self] _, encoder in
-            self.encode(
+            try self.encode(
                 into: encoder,
                 queries: queries,
                 dataset: dataset,
@@ -717,7 +751,7 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
 
         return Metal4FusedL2TopKResult(
             indices: indicesBuffer,
-            distances: distancesBuffer,
+            distances: config.includeDistances ? distancesBuffer : nil,
             numQueries: numQueries,
             k: k,
             route: .fused

@@ -108,7 +108,7 @@ public final class IVFCoarseQuantizerKernel: @unchecked Sendable, Metal4Kernel {
             k: nprobe
         )
 
-        return fusedL2TopK.encode(
+        return try fusedL2TopK.encode(
             into: encoder,
             queries: queries,
             dataset: centroids,
