@@ -740,7 +740,9 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
         config: Metal4FusedL2Config
     ) async throws -> Metal4FusedL2TopKResult {
         let device = context.device.rawDevice
-        let actualK = min(k, FusedL2TopKParameters.maxK)
+        // `k` is served as asked. `FusedL2TopKParameters.init` has already refused a `k` above `maxK`;
+        // clamping it here would return fewer neighbours as if they were the answer
+        // (CapabilitySourceScanTests.testNoRequestIsClampedToACapabilityConstant).
 
         // The full distance matrix is the one allocation here that grows with numQueries × numDataset.
         // Refuse a size that overflows Int, or that no buffer on this device can hold, before allocating
@@ -758,8 +760,8 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
         distanceMatrix.label = "FusedL2TopK.fallback.distances"
 
         // Allocate top-k outputs
-        let outIndicesSize = numQueries * actualK * MemoryLayout<UInt32>.size
-        let outValuesSize = numQueries * actualK * MemoryLayout<Float>.size
+        let outIndicesSize = numQueries * k * MemoryLayout<UInt32>.size
+        let outValuesSize = numQueries * k * MemoryLayout<Float>.size
         guard let outIndices = device.makeBuffer(length: outIndicesSize, options: .storageModeShared),
               let outValues = device.makeBuffer(length: outValuesSize, options: .storageModeShared) else {
             throw VectorError.bufferAllocationFailed(size: outIndicesSize + outValuesSize)
@@ -792,14 +794,14 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
                     outputValues: outValues,
                     queryCount: numQueries,
                     candidateCount: numDataset,
-                    k: actualK,
+                    k: k,
                     mode: .ascending
                 )
             case .standard:
                 let topKParams = TopKParameters(
                     batchSize: numQueries,
                     numElements: numDataset,
-                    k: actualK,
+                    k: k,
                     mode: .minimum,
                     sorted: true
                 )
@@ -817,7 +819,7 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
             indices: outIndices,
             distances: config.includeDistances ? outValues : nil,
             numQueries: numQueries,
-            k: actualK,
+            k: k,
             route: selection == .warp ? .twoPassWarpSelection : .twoPassStandardSelection
         )
     }
@@ -838,14 +840,13 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
         config: Metal4FusedL2Config
     ) async throws -> Metal4FusedL2TopKResult {
         let device = context.device.rawDevice
-        let actualK = min(k, FusedL2TopKParameters.maxK)
 
         // Compute chunk size from guardrail: Q * chunkSize * sizeof(Float) <= maxDistanceMatrixBytes
         let bytesPerCandidate = max(1, numQueries * MemoryLayout<Float>.size)
         let maxCandidatesPerChunk = max(1, maxDistanceMatrixBytes / bytesPerCandidate)
         let chunkSize = min(numDataset, maxCandidatesPerChunk)
 
-        let selectionKind: TwoPassSelectionKind = (actualK <= Metal4WarpSelectionConfig.maxWarpK) ? .warp : .standard
+        let selectionKind: TwoPassSelectionKind = (k <= Metal4WarpSelectionConfig.maxWarpK) ? .warp : .standard
         let sentinel: UInt32 = 0xFFFF_FFFF
 
         // =====================================================================
@@ -853,8 +854,8 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
         // =====================================================================
         if config.preferGPUMergeInChunkedFallback {
             let mergeKernel = self.topKMergeKernel
-            let runningIdxBytes = numQueries * actualK * MemoryLayout<UInt32>.size
-            let runningDistBytes = numQueries * actualK * MemoryLayout<Float>.size
+            let runningIdxBytes = numQueries * k * MemoryLayout<UInt32>.size
+            let runningDistBytes = numQueries * k * MemoryLayout<Float>.size
 
             guard let indicesA = device.makeBuffer(length: runningIdxBytes, options: .storageModeShared),
                   let distancesA = device.makeBuffer(length: runningDistBytes, options: .storageModeShared),
@@ -868,7 +869,7 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
             distancesB.label = "FusedL2TopK.chunked.running.distances[B]"
 
             // Initialize running buffers to sentinel/+infinity so the first merge works
-            let initCount = numQueries * actualK
+            let initCount = numQueries * k
             let initIdxA = indicesA.contents().bindMemory(to: UInt32.self, capacity: initCount)
             let initDistA = distancesA.contents().bindMemory(to: Float.self, capacity: initCount)
             let initIdxB = indicesB.contents().bindMemory(to: UInt32.self, capacity: initCount)
@@ -888,7 +889,7 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
             var chunkStart = 0
             while chunkStart < numDataset {
                 let thisChunkSize = min(chunkSize, numDataset - chunkStart)
-                let chunkK = min(actualK, thisChunkSize)
+                let chunkK = min(k, thisChunkSize)
 
                 // Per-chunk distance matrix
                 let distanceBytes = numQueries * thisChunkSize * MemoryLayout<Float>.size
@@ -910,7 +911,7 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
                 let databaseOffsetBytes = chunkStart * dimension * MemoryLayout<Float>.size
                 let mergeParams = TopKMergeParameters(
                     numQueries: numQueries,
-                    k: actualK,
+                    k: k,
                     chunkK: chunkK,
                     chunkBase: chunkStart
                 )
@@ -992,7 +993,7 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
                 indices: runningIndices,
                 distances: config.includeDistances ? runningDistances : nil,
                 numQueries: numQueries,
-                k: actualK,
+                k: k,
                 route: .chunkedGPUMerge
             )
         }
@@ -1004,13 +1005,13 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
         // CPU-side running top-k per query (k ≤ 128)
         var best: [[TopKPair]] = Array(repeating: [], count: numQueries)
         for q in 0..<numQueries {
-            best[q].reserveCapacity(actualK)
+            best[q].reserveCapacity(k)
         }
 
         var chunkStart = 0
         while chunkStart < numDataset {
             let thisChunkSize = min(chunkSize, numDataset - chunkStart)
-            let chunkK = min(actualK, thisChunkSize)
+            let chunkK = min(k, thisChunkSize)
 
             // Per-chunk distance matrix
             let distanceBytes = numQueries * thisChunkSize * MemoryLayout<Float>.size
@@ -1104,8 +1105,8 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
                     if !aNaN && $0.distance != $1.distance { return $0.distance < $1.distance }
                     return $0.index < $1.index
                 }
-                if merged.count > actualK {
-                    merged.removeLast(merged.count - actualK)
+                if merged.count > k {
+                    merged.removeLast(merged.count - k)
                 }
                 best[q] = merged
             }
@@ -1114,7 +1115,7 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
         }
 
         // Materialize final outputs
-        let finalIndicesBytes = numQueries * actualK * MemoryLayout<UInt32>.size
+        let finalIndicesBytes = numQueries * k * MemoryLayout<UInt32>.size
         guard let finalIndices = device.makeBuffer(length: finalIndicesBytes, options: .storageModeShared) else {
             throw VectorError.bufferAllocationFailed(size: finalIndicesBytes)
         }
@@ -1122,7 +1123,7 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
 
         let finalDistances: (any MTLBuffer)?
         if config.includeDistances {
-            let finalDistancesBytes = numQueries * actualK * MemoryLayout<Float>.size
+            let finalDistancesBytes = numQueries * k * MemoryLayout<Float>.size
             guard let buf = device.makeBuffer(length: finalDistancesBytes, options: .storageModeShared) else {
                 throw VectorError.bufferAllocationFailed(size: finalDistancesBytes)
             }
@@ -1132,13 +1133,13 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
             finalDistances = nil
         }
 
-        let outIdx = finalIndices.contents().bindMemory(to: UInt32.self, capacity: numQueries * actualK)
-        let outDist = finalDistances?.contents().bindMemory(to: Float.self, capacity: numQueries * actualK)
+        let outIdx = finalIndices.contents().bindMemory(to: UInt32.self, capacity: numQueries * k)
+        let outDist = finalDistances?.contents().bindMemory(to: Float.self, capacity: numQueries * k)
 
         for q in 0..<numQueries {
-            let rowBase = q * actualK
+            let rowBase = q * k
             let row = best[q]
-            for i in 0..<actualK {
+            for i in 0..<k {
                 if i < row.count {
                     outIdx[rowBase + i] = row[i].index
                     if let outDist {
@@ -1157,7 +1158,7 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
             indices: finalIndices,
             distances: finalDistances,
             numQueries: numQueries,
-            k: actualK,
+            k: k,
             route: .chunkedCPUMerge
         )
     }

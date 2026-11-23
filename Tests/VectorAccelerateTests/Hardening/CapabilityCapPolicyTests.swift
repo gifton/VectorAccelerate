@@ -186,6 +186,47 @@ final class CapabilityCapPolicyTests: XCTestCase {
         XCTAssertEqual(strided.k, 200, "custom-stride init silently clamped k")
     }
 
+    // MARK: - fusedDistanceTopK: over-cap k must throw, not clamp
+
+    /// `TopKSelectionKernel.fusedDistanceTopK` computed `actualK = min(k, TopKParameters.maxK)` and
+    /// returned a result whose `k` was the clamped value: a top-200 request came back as a top-128 with
+    /// no signal. Nothing guarded it, unlike `select()`. It must throw before allocating or encoding.
+    /// (Consumer port, work order item 3.1; the kind is closed by
+    /// `CapabilitySourceScanTests.testNoRequestIsClampedToACapabilityConstant`.)
+    func testFusedDistanceTopKThrowsAboveCapInsteadOfClamping() async throws {
+        let topK = try await TopKSelectionKernel(context: context)
+        let dot = try await DotProductKernel(context: context)
+        let device = context.device.rawDevice
+
+        let numQueries = 2, numDatabase = 300, dimension = 4
+        let queryValues = (0..<numQueries * dimension).map { Float($0 % 5) }
+        let databaseValues = (0..<numDatabase * dimension).map { Float($0 % 7) }
+        let queries = try XCTUnwrap(device.makeBuffer(
+            bytes: queryValues, length: queryValues.count * 4, options: .storageModeShared))
+        let database = try XCTUnwrap(device.makeBuffer(
+            bytes: databaseValues, length: databaseValues.count * 4, options: .storageModeShared))
+        let parameters = DotProductParameters(numQueries: numQueries, numDatabase: numDatabase, dimension: dimension)
+
+        for k in [129, 200, 0] {
+            do {
+                let result = try await topK.fusedDistanceTopK(
+                    distanceKernel: dot, queries: queries, database: database,
+                    distanceParams: parameters, k: k, mode: .maximum)
+                XCTFail("k \(k) must throw; got a result with k \(result.k)")
+            } catch let error as VectorError {
+                XCTAssertEqual(error.kind, .invalidData, "k \(k): \(error)")
+            }
+        }
+
+        // Control: the cap itself is served in full.
+        let served = try await topK.fusedDistanceTopK(
+            distanceKernel: dot, queries: queries, database: database,
+            distanceParams: parameters, k: 128, mode: .maximum)
+        XCTAssertEqual(served.k, 128)
+        XCTAssertEqual(served.batchSize, numQueries)
+        XCTAssertEqual(served.results(for: 0).count, 128)
+    }
+
     // MARK: - topk_select_batch_kernel: over-cap K must sentinel-fill, not no-op
 
     /// K > 128 hit `if (K > MAX_K) return;` — the output buffer kept whatever bytes the

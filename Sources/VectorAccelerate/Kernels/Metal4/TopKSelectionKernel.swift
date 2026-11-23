@@ -456,6 +456,13 @@ extension TopKSelectionKernel {
         k: Int,
         mode: Metal4SelectionMode = .minimum
     ) async throws -> Metal4TopKResult where K.Parameters: Sendable {
+        // A capability limit is a thrown error, never a smaller answer: this used to clamp
+        // `k` to `maxK` and return a top-128 for a top-200 request
+        // (CapabilityCapPolicyTests.testFusedDistanceTopKThrowsAboveCapInsteadOfClamping).
+        guard k > 0 && k <= TopKParameters.maxK else {
+            throw VectorError.invalidInput("K must be between 1 and \(TopKParameters.maxK), got \(k)")
+        }
+
         let device = context.device.rawDevice
 
         // Extract dimensions from distance params (assuming standard layout)
@@ -479,9 +486,8 @@ extension TopKSelectionKernel {
         distanceBuffer.label = "FusedDistanceTopK.distances"
 
         // Allocate top-k output buffers
-        let actualK = min(k, TopKParameters.maxK)
-        let valuesSize = numQueries * actualK * MemoryLayout<Float>.size
-        let indicesSize = numQueries * actualK * MemoryLayout<UInt32>.size
+        let valuesSize = numQueries * k * MemoryLayout<Float>.size
+        let indicesSize = numQueries * k * MemoryLayout<UInt32>.size
 
         guard let valuesBuffer = device.makeBuffer(length: valuesSize, options: .storageModeShared),
               let indicesBuffer = device.makeBuffer(length: indicesSize, options: .storageModeShared) else {
@@ -491,7 +497,7 @@ extension TopKSelectionKernel {
         let topKParams = TopKParameters(
             batchSize: numQueries,
             numElements: numDatabase,
-            k: actualK,
+            k: k,
             mode: mode,
             sorted: true
         )
@@ -524,7 +530,7 @@ extension TopKSelectionKernel {
             values: valuesBuffer,
             indices: indicesBuffer,
             batchSize: numQueries,
-            k: actualK
+            k: k
         )
     }
 }

@@ -56,7 +56,10 @@ public struct Metal4StreamingConfig: Sendable {
         totalVectorCount: Int64
     ) {
         self.queryCount = queryCount
-        self.k = min(k, Self.maxK)
+        // The request is kept as asked. It used to be clamped to `maxK` here, which hid the request from
+        // the guard in `initializeStreaming`; that guard now throws for a `k` above the cap
+        // (StreamingTopKKernelTests.testConfigPreservesRequestedKAndInitializeThrowsAboveCap).
+        self.k = k
         self.chunkSize = chunkSize
         self.totalVectorCount = totalVectorCount
     }

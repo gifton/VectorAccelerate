@@ -1456,15 +1456,34 @@ final class StreamingTopKKernelTests: XCTestCase {
         XCTAssertEqual(config.numberOfChunks, 10)
     }
 
-    func testKClamping() {
-        let config = Metal4StreamingConfig(
+    /// Rewritten on purpose (consumer port, work order item 3.1). This test used to be `testKClamping` and
+    /// asserted that a `k` of 500 silently became 128. The configuration now keeps the request, and the
+    /// existing guard in `initializeStreaming` throws for it instead of serving a smaller top-k.
+    func testConfigPreservesRequestedKAndInitializeThrowsAboveCap() async throws {
+        let overCap = Metal4StreamingConfig(
             queryCount: 10,
             k: 500,  // Exceeds maxK
             chunkSize: 1000,
             totalVectorCount: 10_000
         )
+        XCTAssertEqual(overCap.k, 500)
 
-        XCTAssertEqual(config.k, Metal4StreamingConfig.maxK)
+        do {
+            _ = try await kernel.initializeStreaming(config: overCap)
+            XCTFail("k 500 is above the cap of \(Metal4StreamingConfig.maxK) and must throw")
+        } catch let error as VectorError {
+            XCTAssertEqual(error.kind, .invalidData, "\(error)")
+        }
+
+        // Control: the cap itself is accepted.
+        let atCap = Metal4StreamingConfig(
+            queryCount: 10,
+            k: Metal4StreamingConfig.maxK,
+            chunkSize: 1000,
+            totalVectorCount: 10_000
+        )
+        XCTAssertEqual(atCap.k, 128)
+        _ = try await kernel.initializeStreaming(config: atCap)
     }
 
     // MARK: - State Tests
