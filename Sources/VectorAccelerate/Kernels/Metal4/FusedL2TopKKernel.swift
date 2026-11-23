@@ -787,7 +787,11 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
             // 3) Select top-k per query
             switch selection {
             case .warp:
-                self.warpSelectionKernel.encode(
+                // `encodeWarp` by name, here and in the chunked route. The auto-routing `encode` would
+                // pick batch_select_k_nearest_* for k above 32; this kernel sends those k to
+                // TopKSelectionKernel instead, so none of its routes dispatches that pair
+                // (CapabilitySourceScanTests.testFusedKernelSelectsThroughEncodeWarpOnly).
+                self.warpSelectionKernel.encodeWarp(
                     into: encoder,
                     distances: distanceMatrix,
                     outputIndices: outIndices,
@@ -940,7 +944,7 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
                     // 2) Top-k within this chunk
                     switch selectionKind {
                     case .warp:
-                        self.warpSelectionKernel.encode(
+                        self.warpSelectionKernel.encodeWarp(
                             into: encoder,
                             distances: distanceMatrix,
                             outputIndices: chunkIndices,
@@ -1050,7 +1054,7 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
                 // 2) Top-k within this chunk
                 switch selectionKind {
                 case .warp:
-                    self.warpSelectionKernel.encode(
+                    self.warpSelectionKernel.encodeWarp(
                         into: encoder,
                         distances: distanceMatrix,
                         outputIndices: outIndices,

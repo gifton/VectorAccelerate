@@ -21,6 +21,12 @@
 //    What the scan cannot see: a clamp written as a ternary or as `clamped(to:)`; a limit held under a
 //    name that does not match the pattern, or copied into a local first; method-call `.min(...)`.
 //
+//  Rule 2 — `FusedL2TopKKernel` selects through `encodeWarp` only.
+//    `WarpOptimizedSelectionKernel.encode` picks the warp kernel up to k = 32 and the batch-select pair
+//    above it. The fused kernel's router sends k above 32 to `TopKSelectionKernel` instead, so it must call
+//    `encodeWarp` by name: then no route of this kernel can reach `batch_select_k_nearest_*`, whatever k
+//    it is handed. The check is that its source says so.
+//
 
 import XCTest
 
@@ -149,6 +155,25 @@ final class CapabilitySourceScanTests: XCTestCase {
         let stale = Self.allowedClampHits.keys.filter { !hits.contains($0) }.sorted()
         XCTAssertEqual(stale, [], "allow-list entries the scan no longer finds; remove them")
     }
+
+    // MARK: - Rule 2
+
+    func testFusedKernelSelectsThroughEncodeWarpOnly() throws {
+        let url = Self.repoRoot.appendingPathComponent("Sources/VectorAccelerate/Kernels/Metal4/FusedL2TopKKernel.swift")
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw XCTSkip("repo sources not present at \(url.path) (running outside the repo)")
+        }
+        let code = String(LostStoreShapeGuardTests.mask(try String(contentsOf: url, encoding: .utf8)))
+
+        XCTAssertTrue(code.contains("warpSelectionKernel.encodeWarp("),
+                      "the warp route no longer calls encodeWarp; this check needs re-deriving")
+        XCTAssertFalse(code.contains("warpSelectionKernel.encode("),
+                       "the auto-routing encode can dispatch batch_select_k_nearest_* for k above 32")
+        XCTAssertFalse(code.contains("encodeBatch("),
+                       "FusedL2TopKKernel must not dispatch batch_select_k_nearest_*")
+    }
+
+    // MARK: - Scanner fixtures
 
     func testClampScannerFixtures() {
         // The four shapes the consumer port found, and the two capability spellings beside them.

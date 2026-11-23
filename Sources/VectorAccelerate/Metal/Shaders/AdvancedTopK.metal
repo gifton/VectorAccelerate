@@ -619,13 +619,30 @@ kernel void batch_select_k_nearest_ascending(
     const uint query_idx = gid.y;
 
     if (batch_idx >= batchSize || query_idx >= queryCount) return;
-    if (k_param == 0 || k_param > MAX_K_PRIVATE) return;
+    if (k_param == 0) return;
+
+    const ulong output_offset = ((ulong)batch_idx * queryCount + query_idx) * k_param;
+
+    if (k_param > MAX_K_PRIVATE) {
+        // A capability cap must never be a silent no-op: the caller would read back whatever bytes the
+        // output held. Publish an all-sentinel row instead, as topk_select_batch_kernel and fused_l2_topk
+        // do (CapabilityCapPolicyTests.testBatchSelectOverCapSentinelFills). One thread writes, as in the
+        // selection below, so the fill does not depend on the threadgroup width the host dispatches.
+        if (tid == 0) {
+            for (uint i = 0; i < k_param; ++i) {
+                indices[output_offset + i] = SENTINEL_INDEX;
+                if (values != nullptr) {
+                    values[output_offset + i] = INFINITY;
+                }
+            }
+        }
+        return;
+    }
 
     const uint K = metal::min(k_param, candidateCount);
 
-    // Calculate input/output offsets
+    // Calculate input offset
     const ulong input_offset = ((ulong)batch_idx * queryCount + query_idx) * candidateCount;
-    const ulong output_offset = ((ulong)batch_idx * queryCount + query_idx) * k_param;
     const device float* query_distances = distances + input_offset;
 
     // Use max-heap to track K smallest (root = largest of the K smallest)
@@ -705,13 +722,28 @@ kernel void batch_select_k_nearest_descending(
     const uint query_idx = gid.y;
 
     if (batch_idx >= batchSize || query_idx >= queryCount) return;
-    if (k_param == 0 || k_param > MAX_K_PRIVATE) return;
+    if (k_param == 0) return;
+
+    const ulong output_offset = ((ulong)batch_idx * queryCount + query_idx) * k_param;
+
+    if (k_param > MAX_K_PRIVATE) {
+        // Over-cap k: an all-sentinel row from one thread — see batch_select_k_nearest_ascending.
+        // The padding value of a descending selection is -INFINITY.
+        if (tid == 0) {
+            for (uint i = 0; i < k_param; ++i) {
+                indices[output_offset + i] = SENTINEL_INDEX;
+                if (values != nullptr) {
+                    values[output_offset + i] = -INFINITY;
+                }
+            }
+        }
+        return;
+    }
 
     const uint K = metal::min(k_param, candidateCount);
 
-    // Calculate input/output offsets
+    // Calculate input offset
     const ulong input_offset = ((ulong)batch_idx * queryCount + query_idx) * candidateCount;
-    const ulong output_offset = ((ulong)batch_idx * queryCount + query_idx) * k_param;
     const device float* query_distances = distances + input_offset;
 
     // Use min-heap to track K largest (root = smallest of the K largest)
