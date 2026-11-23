@@ -56,6 +56,47 @@ final class FusedL2TopKRoutePolicyTests: XCTestCase {
         }
     }
 
+    // MARK: - The merge kernel is required
+
+    /// A library holding an empty kernel for every function `FusedL2TopKKernel` loads, with or without the
+    /// top-k merge kernel. Nothing is dispatched through it; it only has to construct pipelines.
+    private func stubLibrary(includingMerge: Bool, device: any MTLDevice) throws -> any MTLLibrary {
+        var names = [
+            "fused_l2_topk", "l2_distance_kernel", "topk_select_batch_kernel",
+            "warp_select_small_k_ascending", "warp_select_small_k_descending",
+            "batch_select_k_nearest_ascending", "batch_select_k_nearest_descending",
+        ]
+        if includingMerge { names.append("merge_topk_sorted_kernel") }
+        let kernels = names.map { name in
+            "kernel void \(name)(device float* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { out[tid] = 0.0f; }"
+        }
+        let source = "#include <metal_stdlib>\nusing namespace metal;\n" + kernels.joined(separator: "\n")
+        return try device.makeLibrary(source: source, options: nil)
+    }
+
+    /// Work order item 3.1, asked point 4. The merge kernel used to be loaded with `try?`, so a library
+    /// without it (a stale packaged library) constructed fine and every chunked call quietly merged on the
+    /// CPU. `ShaderLibraryCompletenessTests` requires the kernel in every shipped library, so its absence
+    /// is a packaging fault and must fail at construction.
+    func testInitThrowsWhenTheMergeKernelIsMissing() async throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal unavailable") }
+        let context = try await Metal4Context()
+        let device = context.device.rawDevice
+
+        // Control: the stub kernels are enough to construct, so a failure below is about the merge kernel.
+        await context.shaderCompiler.setDefaultLibrary(try stubLibrary(includingMerge: true, device: device))
+        _ = try await FusedL2TopKKernel(context: context)
+
+        await context.shaderCompiler.setDefaultLibrary(try stubLibrary(includingMerge: false, device: device))
+        do {
+            _ = try await FusedL2TopKKernel(context: context)
+            XCTFail("construction must fail when the library has no merge_topk_sorted_kernel")
+        } catch let error as VectorError {
+            XCTAssertEqual(error.kind, .resourceUnavailable, "\(error)")
+            XCTAssertTrue(String(describing: error).localizedCaseInsensitiveContains("merge"), "\(error)")
+        }
+    }
+
     // MARK: - Shapes that cannot be sized
 
     /// With chunking switched off, a 2^32 − 1 by 2^32 − 1 shape asks for a distance matrix of about 2^66

@@ -157,8 +157,11 @@ public struct Metal4FusedL2Config: Sendable {
     /// with a dedicated merge kernel. This avoids repeated CPU readback and
     /// sorting work for large datasets.
     ///
-    /// If the merge shader is unavailable (e.g. older precompiled metallib),
-    /// the kernel will automatically fall back to the CPU merge implementation.
+    /// When disabled, each chunk's top-k is read back and merged on the CPU.
+    ///
+    /// The choice is this flag's alone. The merge kernel is required: a shader library without it
+    /// fails `FusedL2TopKKernel.init` instead of merging on the CPU without a word
+    /// (`FusedL2TopKRoutePolicyTests.testInitThrowsWhenTheMergeKernelIsMissing`).
     public let preferGPUMergeInChunkedFallback: Bool
 
     public init(
@@ -267,10 +270,11 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
     private let topKSelectionKernel: TopKSelectionKernel
     private let warpSelectionKernel: WarpOptimizedSelectionKernel
 
-    /// GPU merge kernel for chunked fallback (optional).
+    /// GPU merge kernel of the chunked route.
     ///
-    /// If unavailable (e.g. older metallib), chunked fallback will use CPU merge.
-    private let topKMergeKernel: TopKMergeKernel?
+    /// Required. `ShaderLibraryCompletenessTests` holds every shipped library to the full kernel set, so a
+    /// library without `merge_topk_sorted_kernel` is a packaging fault and `init` throws for it.
+    private let topKMergeKernel: TopKMergeKernel
 
     /// Direct all-pairs L2 pipeline for fallback paths
     private let allPairsL2Pipeline: any MTLComputePipelineState
@@ -375,9 +379,9 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
         self.topKSelectionKernel = try await TopKSelectionKernel(context: context)
         self.warpSelectionKernel = try await WarpOptimizedSelectionKernel(context: context)
 
-        // Optional GPU merge kernel for chunked fallback (K > 8).
-        // If unavailable (e.g. older precompiled metallib), we fall back to CPU merge.
-        self.topKMergeKernel = try? await TopKMergeKernel(context: context)
+        // GPU merge kernel of the chunked route. Loaded with `try`: a library without it must fail here,
+        // not run every chunked call through the CPU merge unannounced.
+        self.topKMergeKernel = try await TopKMergeKernel(context: context)
     }
 
     // MARK: - Warm Up
@@ -847,7 +851,8 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
         // =====================================================================
         // GPU Merge Path: Maintain running top-k on GPU, merge without CPU readback
         // =====================================================================
-        if config.preferGPUMergeInChunkedFallback, let mergeKernel = self.topKMergeKernel {
+        if config.preferGPUMergeInChunkedFallback {
+            let mergeKernel = self.topKMergeKernel
             let runningIdxBytes = numQueries * actualK * MemoryLayout<UInt32>.size
             let runningDistBytes = numQueries * actualK * MemoryLayout<Float>.size
 
@@ -993,7 +998,7 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
         }
 
         // =====================================================================
-        // CPU Merge Path: Fallback when GPU merge is unavailable or disabled
+        // CPU Merge Path: taken only when the configuration switches the GPU merge off
         // =====================================================================
 
         // CPU-side running top-k per query (k ≤ 128)
