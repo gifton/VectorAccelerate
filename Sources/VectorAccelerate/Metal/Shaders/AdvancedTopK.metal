@@ -190,8 +190,9 @@ kernel void fused_l2_topk(
     if (D > MAX_D || tgs > MAX_TGS) {
         // VA3-011: capability cap must never be a silent no-op (stale output bytes).
         // Sentinel-fill this query's K slots before bailing (CapabilityCapPolicyTests
-        // .testFusedL2TopKOverDimSentinelFills). FusedL2TopKParameters guards D <= MAX_D
-        // host-side; this covers direct kernel dispatch. Uniform condition, no barriers yet.
+        // .testFusedL2TopKOverDimSentinelFills). Host-side, FusedL2TopKKernel.encode throws for
+        // D > MAX_D and its router sends such shapes to the two-pass kernels, so only direct
+        // kernel dispatch lands here. Uniform condition, no barriers yet.
         const ulong cap_off = (ulong)q_id * K;
         for (uint i = tid; i < K; i += tgs) {
             result_indices[cap_off + i] = SENTINEL_INDEX;

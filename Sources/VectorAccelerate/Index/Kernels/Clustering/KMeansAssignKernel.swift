@@ -192,7 +192,14 @@ public final class KMeansAssignKernel: @unchecked Sendable, Metal4Kernel {
 
     // MARK: - Fallback FusedL2TopK Assignment
 
-    private func assignFusedL2TopK(
+    /// Assignment through `FusedL2TopKKernel` with `k` = 1, taken only when the library has no
+    /// `kmeans_assign_points`. Every shipped library has it (`ShaderLibraryCompletenessTests`), so `assign`
+    /// does not reach this in practice.
+    ///
+    /// Internal rather than private so `FusedRouteCallerTests.testKMeansFusedFallbackAt769Dimensions` can
+    /// drive it: it is a caller of `FusedL2TopKKernel` and has to stay correct at every dimension that
+    /// kernel serves.
+    func assignFusedL2TopK(
         vectors: any MTLBuffer,
         centroids: any MTLBuffer,
         numVectors: Int,

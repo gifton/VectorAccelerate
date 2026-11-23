@@ -7,9 +7,11 @@
 //  Phase 5: Kernel Migrations - Batch 2, Priority 2
 //
 //  Features:
-//  - Single-pass L2 distance + top-k selection
-//  - Avoids materializing full distance matrix
-//  - Chunk-based streaming for large datasets
+//  - Single-pass L2 distance + top-k selection where the fused kernel can serve the shape
+//    (dimension <= 768 and k <= 8), with no distance matrix
+//  - Exact two-pass routes for every other shape up to 4,096 dimensions and k = 128
+//  - Chunked routes when the distance matrix would exceed the configured guardrail
+//  - One public capability query, and a result that names the kernel route that served it
 //  - Thread-safe for concurrent encoding
 
 import Foundation
@@ -60,10 +62,14 @@ public struct FusedL2TopKParameters: Sendable {
     /// Number of top elements to select (K)
     public let k: UInt32
 
-    /// Maximum K supported by the kernel
+    /// Maximum K supported by the kernel, on every kernel route
     public static let maxK: Int = 128
 
-    /// Maximum dimension supported by the kernel (supports BERT-768)
+    /// The fused route's dimension limit, under the name it had when it was the whole kernel's.
+    ///
+    /// Until the limit moved to the fused route, `init` rejected every dimension above this value. It no
+    /// longer does: the kernel serves up to `maxSupportedDimension`.
+    @available(*, deprecated, message: "768 is the fused route's limit, not the kernel's. Use fusedRouteMaxDimension for the fused route, maxSupportedDimension for the kernel, or FusedL2TopKKernel.fusedRouteCanServe(dimension:k:).")
     public static let maxDimension: Int = 768
 
     /// Largest dimension the fused single-pass route serves.
@@ -79,20 +85,26 @@ public struct FusedL2TopKParameters: Sendable {
     /// Held equal to the shader constant by the same test as `fusedRouteMaxDimension`.
     public static let fusedRouteMaxK: Int = 8
 
-    /// Largest dimension the two-pass kernel routes are specified for.
+    /// Largest dimension the kernel serves, on its two-pass and chunked routes.
     ///
-    /// Not yet the initialiser's bound: `init` rejects every dimension above `fusedRouteMaxDimension`
-    /// until the routes above it are pinned by tests.
+    /// The distance kernel behind those routes has no dimension limit of its own. This is the top of the
+    /// range the routes are tested over (`FusedL2TopKRouteMatrixTests`), and `init` throws above it so that
+    /// no untested dimension is reachable.
     public static let maxSupportedDimension: Int = 4096
 
     /// Create parameters for fused L2 + Top-K.
     ///
+    /// A shape this accepts is one the kernel serves; which kernel route serves it is
+    /// `FusedL2TopKKernel.route(for:config:)`.
+    ///
     /// - Parameters:
-    ///   - numQueries: Number of query vectors (must be > 0)
-    ///   - numDataset: Number of dataset vectors (must be > 0)
-    ///   - dimension: Vector dimension (must be > 0 and <= maxDimension)
+    ///   - numQueries: Number of query vectors (must be > 0 and fit in 32 bits)
+    ///   - numDataset: Number of dataset vectors (must be > 0 and fit in 32 bits)
+    ///   - dimension: Vector dimension (must be > 0 and <= maxSupportedDimension)
     ///   - k: Number of nearest neighbors to find (must be > 0 and <= maxK)
     /// - Throws: `IndexError.invalidInput` if any parameter is invalid
+    ///   (`FusedL2TopKCapabilityTests.testParametersAcceptUpTo4096DimensionsAndThrowAt4097`,
+    ///   `.testParametersThrowAboveK128`, `.testParametersThrowForCountsBeyond32Bits`)
     public init(
         numQueries: Int,
         numDataset: Int,
@@ -105,12 +117,19 @@ public struct FusedL2TopKParameters: Sendable {
         guard numDataset > 0 else {
             throw IndexError.invalidInput(message: "numDataset must be positive, got \(numDataset)")
         }
+        // The shaders index rows with 32-bit integers. A larger count used to trap in the conversions
+        // at the end of this initialiser (FusedL2TopKCapabilityTests.testParametersThrowForCountsBeyond32Bits).
+        guard numQueries <= Int(UInt32.max), numDataset <= Int(UInt32.max) else {
+            throw IndexError.invalidInput(
+                message: "numQueries (\(numQueries)) and numDataset (\(numDataset)) must each fit in 32 bits"
+            )
+        }
         guard dimension > 0 else {
             throw IndexError.invalidInput(message: "dimension must be positive, got \(dimension)")
         }
-        guard dimension <= Self.fusedRouteMaxDimension else {
+        guard dimension <= Self.maxSupportedDimension else {
             throw IndexError.invalidInput(
-                message: "dimension \(dimension) exceeds maximum supported dimension \(Self.fusedRouteMaxDimension)"
+                message: "dimension \(dimension) exceeds maximum supported dimension \(Self.maxSupportedDimension)"
             )
         }
         guard k > 0 else {
@@ -148,9 +167,9 @@ public struct Metal4FusedL2Config: Sendable {
 
     /// Maximum number of bytes allowed for a materialized distance matrix.
     ///
-    /// This limit is only relevant for the **two-pass fallback** strategies
-    /// (L2Distance -> TopKSelection). The fused kernel (K ≤ 8) does not
-    /// materialize a distance matrix.
+    /// This limit applies to the two-pass routes (distance matrix, then selection). The fused route
+    /// (dimension ≤ 768 and K ≤ 8) materializes no distance matrix and ignores it. A call whose matrix
+    /// would be strictly larger than this takes a chunked route when `enableChunkedFallback` is set.
     public let maxDistanceMatrixBytes: Int
 
     /// Enable chunked processing when the full distance matrix would exceed
@@ -254,21 +273,37 @@ public struct Metal4FusedL2TopKResult: Sendable {
 
 /// Metal 4 Fused L2 Distance + Top-K Selection kernel.
 ///
-/// Computes L2 distances and selects top-k nearest neighbors in a single pass,
-/// avoiding the memory overhead of materializing the full distance matrix.
+/// Returns the exact `k` nearest dataset rows of every query by squared L2 distance, for 1 to 4,096
+/// dimensions and `k` of 1 to 128.
+///
+/// ## Kernel Routes
+///
+/// One of five kernel routes serves a call (`FusedL2TopKRoute`). `route(for:config:)` says which one
+/// will, and the result's `route` says which one did.
+///
+/// | Shape | Route |
+/// |---|---|
+/// | dimension ≤ 768 and K ≤ 8 | fused: one pass, no distance matrix |
+/// | otherwise, K ≤ 32 | two passes, warp selection |
+/// | otherwise | two passes, standard selection |
+/// | not fused, and the distance matrix exceeds `maxDistanceMatrixBytes` | chunked, with the GPU or the CPU merge |
+///
+/// Only the fused route has the 768-dimension limit, because its shader caches the query in threadgroup
+/// memory. Whether it can serve a shape is `fusedRouteCanServe(dimension:k:)`.
 ///
 /// ## Performance Characteristics
 ///
-/// - **Memory**: O(Q × K) vs O(Q × N) for separate distance + selection
+/// - **Memory**: O(Q × K) on the fused route; O(Q × N) for the distance matrix of a two-pass route,
+///   bounded by `maxDistanceMatrixBytes` on a chunked route
 /// - **Algorithm**: Heap-based selection with O(N log K) complexity per query
-/// - **Chunking**: Supports datasets larger than GPU memory via streaming
+/// - **Chunking**: Datasets whose distance matrix exceeds the guardrail are processed in slices
 ///
 /// ## Usage
 ///
 /// ```swift
 /// let kernel = try await FusedL2TopKKernel(context: context)
 ///
-/// // Single-pass nearest neighbor search
+/// // Nearest neighbor search; the kernel picks the route
 /// let result = try await kernel.findNearestNeighbors(
 ///     queries: queryVectors,
 ///     dataset: datasetVectors,
@@ -398,7 +433,7 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
         }
         self.allPairsL2Pipeline = try await device.makeComputePipelineState(function: allPairsL2Func)
 
-        // Fallback kernels (used automatically for K > 8)
+        // Selection kernels of the two-pass and chunked routes
         self.topKSelectionKernel = try await TopKSelectionKernel(context: context)
         self.warpSelectionKernel = try await WarpOptimizedSelectionKernel(context: context)
 
@@ -511,11 +546,18 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
     /// Execute fused L2 + Top-K as standalone operation.
     ///
     /// The kernel route is the one `route(for:config:)` returns for the same arguments, and the result's
-    /// `route` reports it (`FusedL2TopKRoutePolicyTests.testResultReportsTheRouteThatServed`):
-    /// - `k` ≤ 8: the fused single-pass kernel, with no distance matrix
-    /// - 8 < `k` ≤ 32: two passes with warp selection
-    /// - `k` > 32: two passes with standard selection
-    /// - for `k` > 8, a chunked route when the distance matrix would exceed `config.maxDistanceMatrixBytes`
+    /// `route` reports it. Every route returns the exact `k` nearest rows under the library's ordering
+    /// (`FusedL2TopKRouteMatrixTests.testExactFixturesMatchTheCPUReferenceOnEveryRoute`):
+    /// - dimension ≤ 768 and `k` ≤ 8: the fused single-pass kernel, with no distance matrix
+    /// - otherwise, `k` ≤ 32: two passes with warp selection
+    /// - otherwise: two passes with standard selection
+    /// - for any shape the fused kernel does not serve, a chunked route instead when the distance matrix
+    ///   would exceed `config.maxDistanceMatrixBytes`
+    ///
+    /// The fused kernel and the two-pass distance kernel sum the squared differences in different orders,
+    /// so the same pair can get two Float32 distances that differ in their last bits depending on the
+    /// route. Each is within `(dimension + 2) × 2^-24`, relative, of the true value
+    /// (`FusedL2TopKRouteMatrixTests.testRandomInputsMatchADoubleReferenceWithinTheSummationBound`).
     ///
     /// - Parameters:
     ///   - queries: Query vectors buffer
@@ -705,8 +747,9 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
         k: Int,
         chunkSize: Int = 100_000
     ) async throws -> Metal4FusedL2TopKResult {
-        // Uses the robust chunked two-pass fallback:
-        //   L2Distance (per chunk) -> Selection (per chunk) -> CPU merge.
+        // Goes through execute() with a guardrail sized to `chunkSize` rows, so the route is still the
+        // router's: a shape the fused kernel serves stays fused, and anything else is chunked with the
+        // GPU merge when its distance matrix exceeds that guardrail. The result's `route` says which.
         let params = try FusedL2TopKParameters(
             numQueries: queryCount,
             numDataset: datasetCount,

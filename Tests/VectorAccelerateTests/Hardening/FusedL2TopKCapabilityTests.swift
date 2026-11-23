@@ -67,6 +67,62 @@ final class FusedL2TopKCapabilityTests: XCTestCase {
         XCTAssertEqual(FusedL2TopKParameters.maxK, 128)
     }
 
+    /// The owner's decision: the kernel serves up to 4,096 dimensions, the top of the test matrix, and
+    /// throws above it so that no untested range is reachable. 769 used to be the first rejected dimension.
+    func testParametersAcceptUpTo4096DimensionsAndThrowAt4097() throws {
+        for dimension in [1, 768, 769, 1024, 1536, 4096] {
+            let parameters = try FusedL2TopKParameters(numQueries: 2, numDataset: 100, dimension: dimension, k: 8)
+            XCTAssertEqual(Int(parameters.dimension), dimension)
+        }
+        for dimension in [4097, 8192, Int(UInt32.max)] {
+            XCTAssertThrowsError(
+                try FusedL2TopKParameters(numQueries: 2, numDataset: 100, dimension: dimension, k: 8),
+                "dimension \(dimension)"
+            ) { error in
+                guard case IndexError.invalidInput(let message) = error else {
+                    return XCTFail("dimension \(dimension): expected IndexError.invalidInput, got \(error)")
+                }
+                XCTAssertTrue(message.contains("4096"), message)
+                XCTAssertTrue(message.contains("\(dimension)"), message)
+            }
+        }
+    }
+
+    /// `maxK` stays 128 at every dimension.
+    func testParametersThrowAboveK128() throws {
+        for dimension in [768, 769, 4096] {
+            XCTAssertEqual(try FusedL2TopKParameters(numQueries: 2, numDataset: 100, dimension: dimension, k: 128).k, 128)
+            XCTAssertThrowsError(
+                try FusedL2TopKParameters(numQueries: 2, numDataset: 100, dimension: dimension, k: 129),
+                "dimension \(dimension)"
+            ) { error in
+                guard case IndexError.invalidInput(let message) = error else {
+                    return XCTFail("dimension \(dimension): expected IndexError.invalidInput, got \(error)")
+                }
+                XCTAssertTrue(message.contains("128"), message)
+            }
+        }
+    }
+
+    /// The shaders index rows with 32-bit integers, and the parameter type stores the counts as `UInt32`.
+    /// A larger count used to trap in that conversion; a public throwing initialiser has to throw.
+    func testParametersThrowForCountsBeyond32Bits() {
+        let largest = Int(UInt32.max)
+        XCTAssertNoThrow(try FusedL2TopKParameters(numQueries: largest, numDataset: largest, dimension: 1, k: 1))
+
+        for (numQueries, numDataset) in [(largest + 1, 1), (1, largest + 1), (Int.max, Int.max)] {
+            XCTAssertThrowsError(
+                try FusedL2TopKParameters(numQueries: numQueries, numDataset: numDataset, dimension: 1, k: 1),
+                "numQueries \(numQueries), numDataset \(numDataset)"
+            ) { error in
+                guard case IndexError.invalidInput(let message) = error else {
+                    return XCTFail("expected IndexError.invalidInput, got \(error)")
+                }
+                XCTAssertTrue(message.contains("32 bits"), message)
+            }
+        }
+    }
+
     func testFusedRouteCanServeTruthTable() {
         let table: [(dimension: Int, k: Int, expected: Bool)] = [
             (1, 1, true), (767, 8, true), (768, 8, true), (768, 1, true),
@@ -112,6 +168,26 @@ final class FusedL2TopKCapabilityTests: XCTestCase {
         let unchunkedAt799 = Metal4FusedL2Config(maxDistanceMatrixBytes: 799, enableChunkedFallback: false)
         XCTAssertEqual(try route(2, 100, dimension: 64, k: 9, unchunkedAt799), .twoPassWarpSelection)
         XCTAssertEqual(try route(2, 100, dimension: 64, k: 33, unchunkedAt799), .twoPassStandardSelection)
+    }
+
+    /// Above 768 dimensions every `k`, including 8 and below, takes an exact two-pass route.
+    func testRouteQueryAnchorsAbove768Dimensions() throws {
+        // Where both limits meet: 769 dimensions with k of 8 and of 9.
+        XCTAssertEqual(try route(2, 100, dimension: 769, k: 8), .twoPassWarpSelection)
+        XCTAssertEqual(try route(2, 100, dimension: 769, k: 9), .twoPassWarpSelection)
+        XCTAssertEqual(try route(2, 100, dimension: 769, k: 1), .twoPassWarpSelection)
+        XCTAssertEqual(try route(2, 100, dimension: 4096, k: 1), .twoPassWarpSelection)
+        XCTAssertEqual(try route(2, 100, dimension: 1024, k: 32), .twoPassWarpSelection)
+        XCTAssertEqual(try route(2, 100, dimension: 769, k: 33), .twoPassStandardSelection)
+        XCTAssertEqual(try route(2, 100, dimension: 4096, k: 128), .twoPassStandardSelection)
+
+        // Above 768 the guardrail applies to every k, because no k is fused there.
+        let at799 = Metal4FusedL2Config(maxDistanceMatrixBytes: 799)
+        XCTAssertEqual(try route(2, 100, dimension: 1024, k: 16, at799), .chunkedGPUMerge)
+        XCTAssertEqual(try route(2, 100, dimension: 769, k: 1, at799), .chunkedGPUMerge)
+        let cpuMergeAt799 = Metal4FusedL2Config(maxDistanceMatrixBytes: 799, preferGPUMergeInChunkedFallback: false)
+        XCTAssertEqual(try route(2, 100, dimension: 1024, k: 16, cpuMergeAt799), .chunkedCPUMerge)
+        XCTAssertEqual(try route(2, 100, dimension: 769, k: 8, cpuMergeAt799), .chunkedCPUMerge)
     }
 
     /// Work order item 3.1, asked point 4: once the merge kernel is loaded with `try`, the CPU merge runs

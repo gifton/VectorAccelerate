@@ -9,8 +9,14 @@
 //      predicts for the same shape and configuration;
 //    - a shape whose distance matrix cannot be sized is refused with an error, not a trap.
 //
-//  The full dimension × k matrix lives in FusedL2TopKRouteMatrixTests. These tests stay at 768 dimensions and
-//  below, where every route was already reachable before the 768-dimension guard moved.
+//    - the fused-only entry `encode(into:)` throws outside the fused route's limits, and always binds the
+//      distances buffer its shader declares;
+//    - a library without the merge kernel fails at construction;
+//    - `Metal4FusedL2Config.threadgroupSize` is deprecated and not honoured.
+//
+//  The full dimension × k matrix lives in FusedL2TopKRouteMatrixTests. Apart from the one 769-dimension
+//  refusal in the encode test, these tests stay at 768 dimensions and below, where every route was
+//  already reachable before the 768-dimension guard moved.
 //
 
 import XCTest
@@ -89,6 +95,28 @@ final class FusedL2TopKRoutePolicyTests: XCTestCase {
                            [UInt32](repeating: 0xDEAD_BEEF, count: refusedSlots), "\(library): nothing may be written")
             XCTAssertEqual(KNNBuffers.read(refusedDistances, as: Float.self, count: refusedSlots),
                            [Float](repeating: 12345, count: refusedSlots), "\(library): nothing may be written")
+
+            // k = 8 at 769 dimensions: one past the fused route's dimension. The parameters are valid for the
+            // kernel now, so it is this entry that has to refuse them.
+            let wide = try KNNExactCase(
+                fixture: .exactIntegers(queryCount: 5, datasetCount: 150, dimension: 769, selfJoin: false, seed: 11),
+                device: device)
+            let wideQueries = wide.queries, wideDataset = wide.dataset
+            let wideIndices = try KNNBuffers.filled(UInt32(0xDEAD_BEEF), count: 5 * 8, device: device)
+            let wideDistances = try KNNBuffers.filled(Float(12345), count: 5 * 8, device: device)
+            let wideParameters = try wide.parameters(k: 8)
+            do {
+                try await context.executeAndWait { _, encoder in
+                    try kernel.encode(
+                        into: encoder, queries: wideQueries, dataset: wideDataset,
+                        outputIndices: wideIndices, outputDistances: wideDistances, parameters: wideParameters)
+                }
+                XCTFail("\(library): encode must throw for dimension 769")
+            } catch let IndexError.invalidInput(message) {
+                XCTAssertTrue(message.contains("dimension 769"), "\(library): \(message)")
+            }
+            XCTAssertEqual(KNNBuffers.read(wideIndices, as: UInt32.self, count: 5 * 8),
+                           [UInt32](repeating: 0xDEAD_BEEF, count: 5 * 8), "\(library): nothing may be written")
 
             // Control: k = 8 is served, into the caller's buffers and no further.
             let slots = 5 * 8

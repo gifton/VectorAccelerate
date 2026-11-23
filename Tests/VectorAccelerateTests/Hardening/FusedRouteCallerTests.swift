@@ -172,6 +172,162 @@ final class FusedRouteCallerTests: XCTestCase {
         }
     }
 
+    /// Work order item 3.1: "IVF search at 768 and at 769 dimensions for nprobe of 8 and of 9."
+    ///
+    /// With the parameter type no longer rejecting 769 dimensions, a pipeline that still chose its path on
+    /// `nprobe` alone would send (769, 8) to the fused-only `encode`, which would throw, while (769, 9)
+    /// worked. All four are served, and only (768, 8) is the fused route.
+    func testIVFSearchAt768And769DimensionsForNprobe8And9() async throws {
+        let cases: [(dimension: Int, nprobe: Int, route: FusedL2TopKRoute)] = [
+            (768, 8, .fused),
+            (768, 9, .twoPassWarpSelection),
+            (769, 8, .twoPassWarpSelection),
+            (769, 9, .twoPassWarpSelection),
+        ]
+        try await ShippedKernelContexts.forEach { context, library in
+            for testCase in cases {
+                let fixture = IVFExactFixture(dimension: testCase.dimension, seed: 43)
+                // k of 5 and of 8: the list search keeps 8 candidates per thread, so it is exact up to 8.
+                for k in [5, 8] {
+                    try await assertIVFSearch(
+                        context: context, fixture: fixture, nprobe: testCase.nprobe, k: k,
+                        expectedCoarseRoute: testCase.route,
+                        "\(library), dimension \(testCase.dimension), nprobe \(testCase.nprobe), k \(k)")
+                }
+            }
+        }
+    }
+
+    // MARK: - HDBSCAN at 1,024 dimensions
+
+    /// Total weight of a minimum spanning tree over `count` points by Prim's algorithm, in Double.
+    private func primTotalWeight(count: Int, weight: (Int, Int) -> Double) -> Double {
+        var inTree = [Bool](repeating: false, count: count)
+        var best = [Double](repeating: .infinity, count: count)
+        best[0] = 0
+        var total = 0.0
+        for _ in 0..<count {
+            var next = -1
+            for candidate in 0..<count where !inTree[candidate] && (next < 0 || best[candidate] < best[next]) {
+                next = candidate
+            }
+            inTree[next] = true
+            total += best[next]
+            for other in 0..<count where !inTree[other] {
+                best[other] = min(best[other], weight(next, other))
+            }
+        }
+        return total
+    }
+
+    /// Work order item 3.1: "`HDBSCANDistanceModule` at 1,024 dimensions". The module's one public entry,
+    /// `computeMST`, threw above 768 dimensions at its core-distance step, so both that step and the
+    /// spanning tree behind it are reached at this dimension for the first time through the module.
+    ///
+    /// Core distances: the root of a squared distance that is within `(d + 2) × 2^-24` of the truth is
+    /// within half of that, plus one rounding for the root, so it is within the same bound.
+    ///
+    /// Tree weight: every mutual-reachability weight is the largest of two core distances and one distance,
+    /// each within that bound, so the weight is too. The weight of a minimum spanning tree is monotone in
+    /// the edge weights and scales with them, so it moves by the same relative amount at most. Summing the
+    /// n − 1 edge weights in Float32 adds at most n more roundings: `(d + 2 + n) × 2^-24` in all.
+    func testHDBSCANModuleAt1024Dimensions() async throws {
+        let dimension = 1024, count = 100
+        let fixture = KNNFixture.randomUniform(
+            queryCount: count, datasetCount: count, dimension: dimension, selfJoin: true, seed: 41)
+        let squared = KNNReference.doubleDistances(fixture)
+        let bound = KNNReference.summationBound(dimension: dimension)
+
+        try await ShippedKernelContexts.forEach { context, library in
+            let module = try await HDBSCANDistanceModule(context: context)
+            for minSamples in [5, 16] {
+                let label = "\(library), minSamples \(minSamples)"
+                let result = try await module.computeMST(embeddings: fixture.dataset, minSamples: minSamples)
+
+                // Entry 0 of a sorted row is the point itself, so entry minSamples is its k-th nearest other point.
+                let cores = squared.map { $0.sorted()[minSamples].squareRoot() }
+                XCTAssertEqual(result.coreDistances.count, count, label)
+                let worstCore = zip(result.coreDistances, cores).map { abs(Double($0) - $1) / $1 }.max() ?? .infinity
+                XCTAssertLessThanOrEqual(worstCore, bound, "\(label): core distances")
+
+                XCTAssertEqual(result.mst.edges.count, count - 1, label)
+                XCTAssertTrue(Metal4KernelTestHelpers.verifyConnected(edges: result.mst.edges, n: count), label)
+                let reference = primTotalWeight(count: count) { a, b in
+                    max(cores[a], cores[b], squared[a][b].squareRoot())
+                }
+                let treeBound = Double(dimension + 2 + count) * 0x1p-24
+                XCTAssertLessThanOrEqual(
+                    abs(Double(result.mst.totalWeight) - reference) / reference, treeBound,
+                    "\(label): tree weight \(result.mst.totalWeight) against \(reference)")
+            }
+        }
+    }
+
+    // MARK: - Flat index at 769 dimensions
+
+    /// The three flat search paths of `AcceleratedVectorIndex` build `FusedL2TopKParameters` and call
+    /// `execute`. At 769 dimensions each of them threw; each is now served by a two-pass route, and must
+    /// return exactly the reference's rows and distances.
+    func testFlatIndexSearchPathsAt769Dimensions() async throws {
+        let fixture = KNNFixture.exactIntegers(queryCount: 3, datasetCount: 150, dimension: 769, selfJoin: false, seed: 47)
+        let rows = KNNReference.exactSortedRows(fixture)
+
+        try await ShippedKernelContexts.forEach { context, library in
+            let index = try await AcceleratedVectorIndex(
+                configuration: .flat(dimension: 769, capacity: 200), context: context)
+            var handles: [VectorHandle] = []
+            for row in fixture.dataset { handles.append(try await index.insert(row)) }
+
+            func expect(
+                _ found: SearchResults<VectorHandle>, _ expected: some Sequence<KNNReference.Entry>, _ label: String
+            ) {
+                let expected = Array(expected)
+                XCTAssertEqual(found.results.map(\.id), expected.map { handles[Int($0.index)] }, "\(label): rows")
+                XCTAssertEqual(found.results.map(\.distance.bitPattern), expected.map(\.distance.bitPattern), "\(label): distances")
+            }
+
+            // Unfiltered: asks the kernel for k = 5.
+            expect(try await index.search(query: fixture.queries[0], k: 5), rows[0].prefix(5), "\(library), unfiltered")
+
+            // Filtered: asks for 2k and doubles until five even rows have been seen.
+            let even = Set(handles.enumerated().filter { $0.offset % 2 == 0 }.map(\.element))
+            let filtered = try await index.search(query: fixture.queries[0], k: 5) { handle, _ in even.contains(handle) }
+            expect(filtered, rows[0].filter { $0.index % 2 == 0 }.prefix(5), "\(library), filtered")
+
+            // Batch: one call for all three queries.
+            let batch = try await index.search(queries: fixture.queries, k: 5)
+            XCTAssertEqual(batch.count, 3, library)
+            for (query, found) in batch.enumerated() {
+                expect(found, rows[query].prefix(5), "\(library), batch query \(query)")
+            }
+        }
+    }
+
+    // MARK: - K-means fallback at 769 dimensions
+
+    /// `KMeansAssignKernel` assigns through its tiled kernel whenever the library has it, and every shipped
+    /// library does, so its `FusedL2TopKKernel` fallback is not reached in practice. It is still a caller
+    /// the old guard shielded: with `k` = 1 it always took the fused route, and at 769 dimensions it threw.
+    /// Driven directly, it must assign each vector to its nearest centroid, ties to the smaller index.
+    func testKMeansFusedFallbackAt769Dimensions() async throws {
+        // Seven vectors as the queries, five centroids as the dataset.
+        let fixture = KNNFixture.exactIntegers(queryCount: 7, datasetCount: 5, dimension: 769, selfJoin: false, seed: 61)
+        let rows = KNNReference.exactSortedRows(fixture)
+
+        try await ShippedKernelContexts.forEach { context, library in
+            let kernel = try await KMeansAssignKernel(context: context)
+            let device = context.device.rawDevice
+            let result = try await kernel.assignFusedL2TopK(
+                vectors: try KNNBuffers.make(fixture.queries, device: device),
+                centroids: try KNNBuffers.make(fixture.dataset, device: device),
+                numVectors: 7, numCentroids: 5, dimension: 769, startTime: 0)
+
+            XCTAssertEqual(KNNBuffers.read(result.assignments, as: UInt32.self, count: 7), rows.map { $0[0].index }, library)
+            XCTAssertEqual(KNNBuffers.read(result.distances, as: Float.self, count: 7).map(\.bitPattern),
+                           rows.map { $0[0].distance.bitPattern }, library)
+        }
+    }
+
     // MARK: - HDBSCAN core distances
     //
     // The core distance of a point is the distance to its k-th nearest *other* point, so `minSamples` can be
@@ -290,6 +446,8 @@ final class FusedRouteCallerTests: XCTestCase {
             let kernel = try await IVFCoarseQuantizerKernel(context: context)
             let cases: [(dimension: Int, nprobe: Int, throwsError: Bool)] = [
                 (64, 8, false), (64, 9, true), (768, 8, false), (768, 9, true),
+                // Past the fused route's dimension every nprobe is refused here, 8 included.
+                (769, 8, true), (769, 9, true), (769, 1, true),
             ]
             for testCase in cases {
                 let threw = try await coarseEncodeThrows(

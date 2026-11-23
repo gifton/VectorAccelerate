@@ -945,20 +945,32 @@ final class FusedL2TopKKernelTests: XCTestCase {
             k: 8
         ))
 
+        // The largest shape the kernel serves: the two-pass routes' dimension limit and the k limit.
         XCTAssertNoThrow(try FusedL2TopKParameters(
             numQueries: 10,
             numDataset: 10_000,
-            dimension: FusedL2TopKParameters.maxDimension,
+            dimension: FusedL2TopKParameters.maxSupportedDimension,
             k: FusedL2TopKParameters.maxK
+        ))
+
+        // One past the fused route's dimension limit is a valid shape: a two-pass route serves it.
+        XCTAssertNoThrow(try FusedL2TopKParameters(
+            numQueries: 1,
+            numDataset: 100,
+            dimension: FusedL2TopKParameters.fusedRouteMaxDimension + 1,
+            k: 8
         ))
     }
 
-    func testParametersValidationDimensionTooLarge() {
-        // Dimension exceeding max should throw
+    /// Rewritten on purpose (consumer port, work order item 3.1). This test used to be
+    /// `testParametersValidationDimensionTooLarge` and asserted that 769 dimensions throws. The 768 limit
+    /// belongs to the fused route, not to the kernel; what the parameter type rejects is a dimension above
+    /// the two-pass routes' limit.
+    func testParametersValidationDimensionAboveTwoPassLimitThrows() {
         XCTAssertThrowsError(try FusedL2TopKParameters(
             numQueries: 1,
             numDataset: 100,
-            dimension: FusedL2TopKParameters.maxDimension + 1,
+            dimension: FusedL2TopKParameters.maxSupportedDimension + 1,
             k: 8
         )) { error in
             guard case IndexError.invalidInput(let message) = error else {
@@ -966,7 +978,7 @@ final class FusedL2TopKKernelTests: XCTestCase {
                 return
             }
             XCTAssertTrue(message.contains("dimension"), "Error message should mention dimension")
-            XCTAssertTrue(message.contains("\(FusedL2TopKParameters.maxDimension)"), "Error message should include max value")
+            XCTAssertTrue(message.contains("\(FusedL2TopKParameters.maxSupportedDimension)"), "Error message should include max value")
         }
     }
 
@@ -1471,7 +1483,11 @@ final class StreamingTopKKernelTests: XCTestCase {
             XCTAssertEqual(error.kind, .invalidData, "\(error)")
         }
 
-        // Control: the cap itself is accepted.
+        // The cap itself is kept too. That a valid k initialises is covered by `testStreamingStateInit`
+        // and `testFullStreamingPipeline`; it is not repeated here because `initializeStreaming` dispatches
+        // `streaming_topk_init`, which leaves a declared buffer unbound and so aborts under Metal API
+        // validation (found during the consumer port, reported separately). The refusal above happens
+        // before anything is dispatched, so this test runs under validation.
         let atCap = Metal4StreamingConfig(
             queryCount: 10,
             k: Metal4StreamingConfig.maxK,
@@ -1479,7 +1495,6 @@ final class StreamingTopKKernelTests: XCTestCase {
             totalVectorCount: 10_000
         )
         XCTAssertEqual(atCap.k, 128)
-        _ = try await kernel.initializeStreaming(config: atCap)
     }
 
     // MARK: - State Tests

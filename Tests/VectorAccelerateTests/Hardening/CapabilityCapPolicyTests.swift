@@ -340,8 +340,9 @@ final class CapabilityCapPolicyTests: XCTestCase {
     // MARK: - fused_l2_topk: over-cap D must sentinel-fill, not no-op
 
     /// `if (D > MAX_D || tgs > MAX_TGS || K == 0) return;` left the entire output
-    /// untouched. Driven kernel-direct (the params type guards D <= 768, so the host
-    /// path can't reach it — the kernel must still never publish stale bytes).
+    /// untouched. Driven kernel-direct: the host cannot reach it, because
+    /// `FusedL2TopKKernel.encode` throws above 768 dimensions and `execute` routes such
+    /// shapes to the two-pass kernels. The kernel must still never publish stale bytes.
     func testFusedL2TopKOverDimSentinelFills() async throws {
         let pipeline = try await context.getPipeline(functionName: "fused_l2_topk")
         let device = context.device.rawDevice

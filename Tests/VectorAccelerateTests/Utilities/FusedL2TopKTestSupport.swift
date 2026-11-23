@@ -272,7 +272,10 @@ enum KNNBuffers {
 
 /// An integer fixture with its buffers and its reference rows, built once and reused across `k`,
 /// configurations and routes.
-struct KNNExactCase {
+///
+/// `@unchecked Sendable`: every member is immutable after `init`, and the two buffers are only read, by
+/// the GPU, once uploaded. That is what lets the concurrency test share one case between tasks.
+struct KNNExactCase: @unchecked Sendable {
     let fixture: KNNFixture
     let sortedRows: [[KNNReference.Entry]]
     let queries: any MTLBuffer
@@ -325,6 +328,127 @@ struct KNNExactCase {
             XCTAssertNil(result.distances, "\(label): distances were not asked for", file: file, line: line)
         }
         return result
+    }
+}
+
+// MARK: - Comparison of one execute call with a Double reference
+
+/// A random fixture with its buffers and its Double reference.
+///
+/// Random rows cannot be compared bit for bit: the kernel routes sum in different orders. What can be
+/// stated is how far any Float32 sum of the same non-negative terms may sit from the true value
+/// (`KNNReference.summationBound`), and three things follow from every distance being within that bound:
+///  - the distance reported for a returned row is within the bound of that row's true distance;
+///  - the distance reported at rank r is within the bound of the true r-th smallest distance. If every
+///    value moves by a relative ε at most, so does every order statistic: at least r + 1 values are at or
+///    below (1 + ε) × the true r-th smallest, and at most r are below (1 − ε) × it;
+///  - the reported rows are ordered the library's way on the reported values: ascending, ties to the
+///    smaller index.
+/// Row identities are not compared with the reference's, because two true distances closer than the bound
+/// may legitimately swap.
+struct KNNRandomCase: @unchecked Sendable {
+    let fixture: KNNFixture
+    /// True squared distances, `[query][dataset]`.
+    let reference: [[Double]]
+    /// Each row of `reference`, ascending.
+    let sortedReference: [[Double]]
+    let queries: any MTLBuffer
+    let dataset: any MTLBuffer
+    let bound: Double
+
+    init(fixture: KNNFixture, device: any MTLDevice) throws {
+        self.fixture = fixture
+        self.reference = KNNReference.doubleDistances(fixture)
+        self.sortedReference = reference.map { $0.sorted() }
+        self.queries = try KNNBuffers.make(fixture.queries, device: device)
+        self.dataset = try KNNBuffers.make(fixture.dataset, device: device)
+        self.bound = KNNReference.summationBound(dimension: fixture.dimension)
+    }
+
+    func parameters(k: Int) throws -> FusedL2TopKParameters {
+        try FusedL2TopKParameters(
+            numQueries: fixture.queries.count, numDataset: fixture.dataset.count,
+            dimension: fixture.dimension, k: k)
+    }
+
+    func isWithinBound(_ value: Double, of truth: Double) -> Bool {
+        // A sum of non-negative terms is zero only when every term is, and then every Float32 order gives 0.
+        truth == 0 ? value == 0 : abs(value - truth) <= bound * truth
+    }
+
+    /// Checks one row of results against the reference for `query`. `indices` and `distances` hold `k` slots.
+    func problems(query: Int, indices: [UInt32], distances: [Float]) -> [String] {
+        let datasetCount = fixture.dataset.count
+        var problems: [String] = []
+        var seen = Set<UInt32>()
+        for rank in 0..<indices.count {
+            let index = indices[rank], reported = distances[rank]
+            let place = "query \(query) rank \(rank)"
+            if rank >= datasetCount {
+                if index != KNNReference.sentinelIndex || reported != .infinity {
+                    problems.append("\(place): expected padding, got index \(index), distance \(reported)")
+                }
+                continue
+            }
+            guard index < UInt32(datasetCount) else {
+                problems.append("\(place): index \(index) is not a dataset row")
+                continue
+            }
+            if !seen.insert(index).inserted { problems.append("\(place): row \(index) returned twice") }
+
+            let own = reference[query][Int(index)]
+            if !isWithinBound(Double(reported), of: own) {
+                problems.append("\(place): reported \(reported) for row \(index), whose distance is \(own)")
+            }
+            let expected = sortedReference[query][rank]
+            if !isWithinBound(Double(reported), of: expected) {
+                problems.append("\(place): reported \(reported), but the rank's true distance is \(expected)")
+            }
+            if rank > 0, indices[rank - 1] != KNNReference.sentinelIndex {
+                let previous = distances[rank - 1]
+                if !(previous < reported || (previous == reported && indices[rank - 1] < index)) {
+                    problems.append("\(place): not after rank \(rank - 1) under (distance, index) order")
+                }
+            }
+        }
+        return problems
+    }
+
+    /// Runs `execute`, checks the route and, when distances were asked for, every row against the
+    /// reference. Returns the indices so a run without distances can be compared with one with them.
+    @discardableResult
+    func assertExecuteWithinBound(
+        kernel: FusedL2TopKKernel, k: Int, config: Metal4FusedL2Config,
+        expectedRoute: FusedL2TopKRoute, _ label: String,
+        file: StaticString = #filePath, line: UInt = #line
+    ) async throws -> [UInt32] {
+        let parameters = try parameters(k: k)
+        let result = try await kernel.execute(
+            queries: queries, dataset: dataset, parameters: parameters, config: config)
+
+        XCTAssertEqual(result.route, expectedRoute, "\(label): reported route", file: file, line: line)
+        XCTAssertEqual(result.route, FusedL2TopKKernel.route(for: parameters, config: config),
+                       "\(label): reported route differs from the route query", file: file, line: line)
+
+        let queryCount = fixture.queries.count
+        let indices = KNNBuffers.read(result.indices, as: UInt32.self, count: queryCount * k)
+        guard config.includeDistances else {
+            XCTAssertNil(result.distances, "\(label): distances were not asked for", file: file, line: line)
+            return indices
+        }
+        let distances = KNNBuffers.read(
+            try XCTUnwrap(result.distances, "\(label): distances missing", file: file, line: line),
+            as: Float.self, count: queryCount * k)
+
+        var found: [String] = []
+        for query in 0..<queryCount {
+            let row = (query * k)..<((query + 1) * k)
+            found.append(contentsOf: problems(query: query, indices: Array(indices[row]), distances: Array(distances[row])))
+        }
+        if let first = found.first {
+            XCTFail("\(label): \(found.count) problems under bound \(bound); first: \(first)", file: file, line: line)
+        }
+        return indices
     }
 }
 
