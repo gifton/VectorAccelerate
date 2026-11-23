@@ -1184,7 +1184,6 @@ final class FusedL2TopKKernelTests: XCTestCase {
         // Full distance matrix bytes = Q * N * sizeof(Float) = 2 * 100 * 4 = 800.
         let config = Metal4FusedL2Config(
             includeDistances: true,
-            threadgroupSize: 256,
             maxDistanceMatrixBytes: 256,
             enableChunkedFallback: true
         )
@@ -1277,7 +1276,6 @@ final class FusedL2TopKKernelTests: XCTestCase {
         // Test with GPU merge enabled (default)
         let gpuMergeConfig = Metal4FusedL2Config(
             includeDistances: true,
-            threadgroupSize: 256,
             maxDistanceMatrixBytes: 512,
             enableChunkedFallback: true,
             preferGPUMergeInChunkedFallback: true
@@ -1294,7 +1292,6 @@ final class FusedL2TopKKernelTests: XCTestCase {
         // Test with CPU merge (GPU merge disabled)
         let cpuMergeConfig = Metal4FusedL2Config(
             includeDistances: true,
-            threadgroupSize: 256,
             maxDistanceMatrixBytes: 512,
             enableChunkedFallback: true,
             preferGPUMergeInChunkedFallback: false
@@ -1383,7 +1380,6 @@ final class FusedL2TopKKernelTests: XCTestCase {
         // Force chunked fallback
         let config = Metal4FusedL2Config(
             includeDistances: true,
-            threadgroupSize: 256,
             maxDistanceMatrixBytes: 1024,  // Force chunking
             enableChunkedFallback: true,
             preferGPUMergeInChunkedFallback: true

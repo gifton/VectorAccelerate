@@ -166,6 +166,61 @@ final class FusedL2TopKRoutePolicyTests: XCTestCase {
         }
     }
 
+    // MARK: - threadgroupSize
+
+    /// `Metal4FusedL2Config.threadgroupSize` was accepted, clamped to 256 and never read: the fused dispatch
+    /// is 256 threads per threadgroup whatever it says. The owner chose to deprecate it rather than honour
+    /// it, because partial SIMD groups are not established anywhere in the library.
+    ///
+    /// A deprecation changes nothing at run time, so this test passes before and after it. It pins what
+    /// "not honoured" means: the value is still reported back, the dispatch geometry ignores it, and the
+    /// results are the same.
+    @available(*, deprecated, message: "exercises the deprecated threadgroupSize on purpose")
+    func testThreadgroupSizeIsNotHonoured() async throws {
+        let narrow = Metal4FusedL2Config(threadgroupSize: 64)
+        XCTAssertEqual(narrow.threadgroupSize, 64)
+        XCTAssertEqual(Metal4FusedL2Config(threadgroupSize: 4096).threadgroupSize, 256)
+        XCTAssertEqual(Metal4FusedL2Config().threadgroupSize, 256)
+        XCTAssertEqual(Metal4FusedL2Config.default.threadgroupSize, 256)
+
+        // The other fields are untouched by which initialiser built the value.
+        let custom = Metal4FusedL2Config(
+            includeDistances: false, threadgroupSize: 64, maxDistanceMatrixBytes: 740,
+            enableChunkedFallback: false, preferGPUMergeInChunkedFallback: false)
+        XCTAssertFalse(custom.includeDistances)
+        XCTAssertEqual(custom.maxDistanceMatrixBytes, 740)
+        XCTAssertFalse(custom.enableChunkedFallback)
+        XCTAssertFalse(custom.preferGPUMergeInChunkedFallback)
+
+        try await ShippedKernelContexts.forEach { context, library in
+            let kernel = try await FusedL2TopKKernel(context: context)
+            let device = context.device.rawDevice
+            let exact = try KNNExactCase(
+                fixture: .exactIntegers(queryCount: 5, datasetCount: 150, dimension: 64, selfJoin: false, seed: 19),
+                device: device)
+            let queries = exact.queries, dataset = exact.dataset
+
+            // The geometry the kernel dispatches.
+            let indices = try KNNBuffers.filled(UInt32(0), count: 5 * 8, device: device)
+            let parameters = try exact.parameters(k: 8)
+            let geometry: Metal4EncodingResult = try await context.execute { _, encoder in
+                try kernel.encode(
+                    into: encoder, queries: queries, dataset: dataset,
+                    outputIndices: indices, outputDistances: nil, parameters: parameters)
+            }
+            XCTAssertEqual(geometry.threadsPerThreadgroup.width, 256, library)
+            XCTAssertEqual(geometry.threadsPerThreadgroup.width, FusedL2TopKKernel.fusedThreadsPerThreadgroup, library)
+            XCTAssertEqual(geometry.threadgroups.width, 5, library)
+
+            // A configuration asking for 64 gives the same exact results, on the fused route and beyond it.
+            try await exact.assertExecuteMatchesReference(
+                kernel: kernel, k: 8, config: narrow, expectedRoute: .fused, "\(library), threadgroupSize 64, k 8")
+            try await exact.assertExecuteMatchesReference(
+                kernel: kernel, k: 9, config: narrow, expectedRoute: .twoPassWarpSelection,
+                "\(library), threadgroupSize 64, k 9")
+        }
+    }
+
     // MARK: - The merge kernel is required
 
     /// A library holding an empty kernel for every function `FusedL2TopKKernel` loads, with or without the

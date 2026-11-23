@@ -136,8 +136,15 @@ public struct Metal4FusedL2Config: Sendable {
     /// Whether to include distance values in output
     public let includeDistances: Bool
 
-    /// Threadgroup size for kernel dispatch
-    public let threadgroupSize: Int
+    /// Not honoured, and never was. `FusedL2TopKKernel` dispatches its fused kernel with 256 threads per
+    /// threadgroup whatever this holds (`FusedL2TopKRoutePolicyTests.testThreadgroupSizeIsNotHonoured`).
+    /// It is deprecated rather than honoured because the shaders assume complete 32-lane SIMD groups, and
+    /// partial groups are not established anywhere in the library.
+    @available(*, deprecated, message: "Not honoured: FusedL2TopKKernel always dispatches 256 threads per threadgroup, and this value was never read.")
+    public var threadgroupSize: Int { storedThreadgroupSize }
+
+    /// Backing storage for the deprecated `threadgroupSize`, kept so the value still reads back as before.
+    private let storedThreadgroupSize: Int
 
     /// Maximum number of bytes allowed for a materialized distance matrix.
     ///
@@ -166,13 +173,29 @@ public struct Metal4FusedL2Config: Sendable {
 
     public init(
         includeDistances: Bool = true,
-        threadgroupSize: Int = 256,
         maxDistanceMatrixBytes: Int = 64 * 1024 * 1024,
         enableChunkedFallback: Bool = true,
         preferGPUMergeInChunkedFallback: Bool = true
     ) {
         self.includeDistances = includeDistances
-        self.threadgroupSize = min(threadgroupSize, 256)
+        self.storedThreadgroupSize = FusedL2TopKKernel.fusedThreadsPerThreadgroup
+        self.maxDistanceMatrixBytes = maxDistanceMatrixBytes
+        self.enableChunkedFallback = enableChunkedFallback
+        self.preferGPUMergeInChunkedFallback = preferGPUMergeInChunkedFallback
+    }
+
+    /// The initialiser that takes `threadgroupSize`. The argument has no default here, so a call that
+    /// omits it resolves to the initialiser above.
+    @available(*, deprecated, message: "threadgroupSize is not honoured: FusedL2TopKKernel always dispatches 256 threads per threadgroup. Use the initializer without it.")
+    public init(
+        includeDistances: Bool = true,
+        threadgroupSize: Int,
+        maxDistanceMatrixBytes: Int = 64 * 1024 * 1024,
+        enableChunkedFallback: Bool = true,
+        preferGPUMergeInChunkedFallback: Bool = true
+    ) {
+        self.includeDistances = includeDistances
+        self.storedThreadgroupSize = min(threadgroupSize, FusedL2TopKKernel.fusedThreadsPerThreadgroup)
         self.maxDistanceMatrixBytes = maxDistanceMatrixBytes
         self.enableChunkedFallback = enableChunkedFallback
         self.preferGPUMergeInChunkedFallback = preferGPUMergeInChunkedFallback
@@ -701,7 +724,6 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
             parameters: params,
             config: Metal4FusedL2Config(
                 includeDistances: true,
-                threadgroupSize: 256,
                 maxDistanceMatrixBytes: maxBytes,
                 enableChunkedFallback: true
             )
