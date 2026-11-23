@@ -172,6 +172,87 @@ final class FusedRouteCallerTests: XCTestCase {
         }
     }
 
+    // MARK: - HDBSCAN core distances
+    //
+    // The core distance of a point is the distance to its k-th nearest *other* point, so `minSamples` can be
+    // at most n − 1 (the bound VectorCore's `KNNGraph.bruteForce` uses). `HDBSCANDistanceModule` computed
+    // `min(k + 1, n)` instead: a `minSamples` at or above the point count silently became "the distance to
+    // the farthest point". It also left a core distance at 0 when a neighbour row came back short. Both are
+    // errors now.
+
+    private func assertInvalidInput(
+        _ label: String, file: StaticString = #filePath, line: UInt = #line,
+        _ operation: () async throws -> Void
+    ) async {
+        do {
+            try await operation()
+            XCTFail("\(label): expected an error", file: file, line: line)
+        } catch let error as VectorError {
+            XCTAssertEqual(error.kind, .invalidData, "\(label): \(error)", file: file, line: line)
+        } catch {
+            XCTFail("\(label): threw \(error), not VectorError.invalidInput", file: file, line: line)
+        }
+    }
+
+    /// Twelve integer points in six dimensions, so squared distances are exact and the square root taken on
+    /// the CPU from the same Float gives the same bits on both sides.
+    func testCoreDistancesServeMinSamplesOfNMinus1AndThrowAtN() async throws {
+        let fixture = KNNFixture.exactIntegers(queryCount: 12, datasetCount: 12, dimension: 6, selfJoin: true, seed: 37)
+        let rows = KNNReference.exactSortedRows(fixture)   // row i: every point by (distance to i, index), i itself first
+
+        try await ShippedKernelContexts.forEach { context, library in
+            let module = try await HDBSCANDistanceModule(context: context)
+
+            // Served: an ordinary minSamples, and the largest one there is, n − 1 = 11.
+            for minSamples in [5, 11] {
+                let result = try await module.computeMST(embeddings: fixture.dataset, minSamples: minSamples)
+                let expected = rows.map { $0[minSamples].distance.squareRoot() }
+                XCTAssertEqual(result.coreDistances.map(\.bitPattern), expected.map(\.bitPattern),
+                               "\(library), minSamples \(minSamples)")
+                XCTAssertEqual(result.mst.edges.count, 11, "\(library), minSamples \(minSamples)")
+            }
+
+            // Refused: the point count and above, and anything below 1.
+            for minSamples in [12, 13, 0, -1] {
+                await assertInvalidInput("\(library), minSamples \(minSamples) for 12 points") {
+                    _ = try await module.computeMST(embeddings: fixture.dataset, minSamples: minSamples)
+                }
+            }
+
+            // One point has no other point, so no minSamples is valid for it.
+            await assertInvalidInput("\(library), one point") {
+                _ = try await module.computeMST(embeddings: [fixture.dataset[0]], minSamples: 1)
+            }
+
+            // No points is not an error: there is nothing to compute.
+            let empty = try await module.computeMST(embeddings: [], minSamples: 5)
+            XCTAssertEqual(empty.pointCount, 0, library)
+            XCTAssertTrue(empty.coreDistances.isEmpty, library)
+        }
+    }
+
+    /// The step from neighbour rows to core distances, on its own. A row shorter than k + 1 means the
+    /// search did not return what was asked for; that used to become a core distance of 0.
+    func testShortNeighbourRowThrows() throws {
+        let full: [[(index: Int, distance: Float)]] = [
+            [(index: 0, distance: 0), (index: 1, distance: 4), (index: 2, distance: 9)],
+            [(index: 1, distance: 0), (index: 0, distance: 4), (index: 2, distance: 25)],
+        ]
+        XCTAssertEqual(try HDBSCANDistanceModule.coreDistances(fromNeighbourRows: full, k: 1), [2, 2])
+        XCTAssertEqual(try HDBSCANDistanceModule.coreDistances(fromNeighbourRows: full, k: 2), [3, 5])
+
+        let short: [[(index: Int, distance: Float)]] = [
+            [(index: 0, distance: 0), (index: 1, distance: 4)],
+            [(index: 1, distance: 0)],
+        ]
+        XCTAssertThrowsError(try HDBSCANDistanceModule.coreDistances(fromNeighbourRows: short, k: 1)) { error in
+            XCTAssertEqual((error as? VectorError)?.kind, .invalidOperation, "\(error)")
+            XCTAssertTrue("\(error)".contains("point 1"), "\(error)")
+        }
+    }
+
+    // MARK: - IVF coarse encode
+
     /// Whether `IVFCoarseQuantizerKernel.encode` throws for (dimension, nprobe), driven on a real encoder.
     private func coarseEncodeThrows(
         context: Metal4Context, kernel: IVFCoarseQuantizerKernel, dimension: Int, nprobe: Int

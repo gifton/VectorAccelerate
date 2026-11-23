@@ -99,8 +99,12 @@ public final class HDBSCANDistanceModule: @unchecked Sendable {
     ///
     /// - Parameters:
     ///   - embeddings: N×D embedding matrix (row-major)
-    ///   - minSamples: k value for core distance (default: 5)
-    /// - Returns: Core distances and MST result
+    ///   - minSamples: k value for core distance (default: 5). Must be between 1 and N − 1: the core
+    ///     distance is the distance to the k-th nearest other point. It is not clamped.
+    /// - Returns: Core distances and MST result. An empty input returns an empty result.
+    /// - Throws: `VectorError.invalidInput` when `minSamples` is below 1 or at or above the point count,
+    ///   which includes every `minSamples` for a single point
+    ///   (`FusedRouteCallerTests.testCoreDistancesServeMinSamplesOfNMinus1AndThrowAtN`).
     public func computeMST(
         embeddings: [[Float]],
         minSamples: Int = 5
@@ -172,42 +176,58 @@ public final class HDBSCANDistanceModule: @unchecked Sendable {
         )
     }
 
-    // MARK: - Private Helpers
+    // MARK: - Core Distances
 
     /// Compute core distances using k-NN search.
     ///
-    /// The core distance for point p is the distance to its k-th nearest neighbor.
+    /// The core distance of a point is the distance to its k-th nearest *other* point, so `k` can be at
+    /// most `n − 1`, the bound VectorCore's `KNNGraph.bruteForce` uses. This used to ask for
+    /// `min(k + 1, n)` neighbours, which turned a `k` at or above the point count into "the distance to
+    /// the farthest point" with no error, and returned zeros for a `k` of 0. Both are refused now
+    /// (`FusedRouteCallerTests.testCoreDistancesServeMinSamplesOfNMinus1AndThrowAtN`). A single point has
+    /// no other point, so no `k` is valid for it.
     private func computeCoreDistances(
         embeddings: [[Float]],
         k: Int
     ) async throws -> [Float] {
         let n = embeddings.count
-        guard n > 1 else {
-            return [Float](repeating: 0, count: n)
+        guard k >= 1, k <= n - 1 else {
+            throw VectorError.invalidInput(
+                "minSamples must be between 1 and pointCount − 1 (\(n - 1) for \(n) points), got \(k)"
+            )
         }
 
-        // Use k+1 because the nearest neighbor of a point is itself (distance 0)
-        let effectiveK = min(k + 1, n)
-
+        // k + 1 neighbours, because the nearest neighbour of a point is itself (distance 0).
         // Compute all-pairs k-NN (query = database = embeddings)
         let results = try await topKKernel.findNearestNeighbors(
             queries: embeddings,
             dataset: embeddings,
-            k: effectiveK,
+            k: k + 1,
             includeDistances: true
         )
 
-        // Extract k-th nearest neighbor distance (index k, since index 0 is self)
-        var coreDistances = [Float](repeating: 0, count: n)
-        for i in 0..<n {
-            if results[i].count >= effectiveK {
-                // The k-th index (0-indexed) after self is at position min(k, count-1)
-                let kIndex = min(k, results[i].count - 1)
-                // FusedL2TopK returns squared distances, need sqrt for core distance
-                coreDistances[i] = sqrt(results[i][kIndex].distance)
-            }
-        }
+        return try Self.coreDistances(fromNeighbourRows: results, k: k)
+    }
 
-        return coreDistances
+    /// The distance to the k-th nearest other point, per row of a self-join that includes the point itself.
+    ///
+    /// Each row holds squared distances in ascending order with the point itself among the zeros, so entry
+    /// `k` is the k-th nearest other point; the root is taken here. A row shorter than `k + 1` means the
+    /// search did not return what was asked for. That used to leave the core distance at 0; it throws
+    /// (`FusedRouteCallerTests.testShortNeighbourRowThrows`).
+    ///
+    /// Internal rather than private so that test can reach it: no valid input produces a short row.
+    static func coreDistances(
+        fromNeighbourRows rows: [[(index: Int, distance: Float)]],
+        k: Int
+    ) throws -> [Float] {
+        try rows.enumerated().map { point, row in
+            guard row.count > k else {
+                throw VectorError.invalidOperation(
+                    "nearest-neighbour search returned \(row.count) neighbours for point \(point), expected \(k + 1)"
+                )
+            }
+            return row[k].distance.squareRoot()
+        }
     }
 }
