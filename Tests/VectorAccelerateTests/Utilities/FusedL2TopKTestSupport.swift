@@ -267,3 +267,81 @@ enum KNNBuffers {
         return Array(UnsafeBufferPointer(start: buffer.contents().assumingMemoryBound(to: T.self), count: count))
     }
 }
+
+// MARK: - Exact comparison of one execute call
+
+/// An integer fixture with its buffers and its reference rows, built once and reused across `k`,
+/// configurations and routes.
+struct KNNExactCase {
+    let fixture: KNNFixture
+    let sortedRows: [[KNNReference.Entry]]
+    let queries: any MTLBuffer
+    let dataset: any MTLBuffer
+
+    init(fixture: KNNFixture, device: any MTLDevice) throws {
+        self.fixture = fixture
+        self.sortedRows = KNNReference.exactSortedRows(fixture)
+        self.queries = try KNNBuffers.make(fixture.queries, device: device)
+        self.dataset = try KNNBuffers.make(fixture.dataset, device: device)
+    }
+
+    func parameters(k: Int) throws -> FusedL2TopKParameters {
+        try FusedL2TopKParameters(
+            numQueries: fixture.queries.count, numDataset: fixture.dataset.count,
+            dimension: fixture.dimension, k: k)
+    }
+
+    /// Runs `execute` and holds the whole result to the reference:
+    ///  - the reported route equals `expectedRoute` and equals `FusedL2TopKKernel.route(for:config:)`;
+    ///  - all `numQueries × k` indices equal the reference, sentinel padding included;
+    ///  - with distances, their bit patterns equal the reference; without, `distances` is nil.
+    @discardableResult
+    func assertExecuteMatchesReference(
+        kernel: FusedL2TopKKernel, k: Int, config: Metal4FusedL2Config,
+        expectedRoute: FusedL2TopKRoute, _ label: String,
+        file: StaticString = #filePath, line: UInt = #line
+    ) async throws -> Metal4FusedL2TopKResult {
+        let parameters = try parameters(k: k)
+        let result = try await kernel.execute(
+            queries: queries, dataset: dataset, parameters: parameters, config: config)
+
+        XCTAssertEqual(result.route, expectedRoute, "\(label): reported route", file: file, line: line)
+        XCTAssertEqual(result.route, FusedL2TopKKernel.route(for: parameters, config: config),
+                       "\(label): reported route differs from the route query", file: file, line: line)
+
+        let slots = fixture.queries.count * k
+        XCTAssertEqual(result.numQueries, fixture.queries.count, label, file: file, line: line)
+        XCTAssertEqual(result.k, k, label, file: file, line: line)
+        let expected = KNNReference.flatTopK(sortedRows, k: k)
+
+        KNNAssert.same(KNNBuffers.read(result.indices, as: UInt32.self, count: slots), expected.indices,
+                       k: k, "\(label): indices", file: file, line: line)
+        if config.includeDistances {
+            let distances = try XCTUnwrap(result.distances, "\(label): distances missing", file: file, line: line)
+            KNNAssert.same(KNNBuffers.read(distances, as: Float.self, count: slots).map(\.bitPattern),
+                           expected.distances.map(\.bitPattern),
+                           k: k, "\(label): distance bit patterns", file: file, line: line)
+        } else {
+            XCTAssertNil(result.distances, "\(label): distances were not asked for", file: file, line: line)
+        }
+        return result
+    }
+}
+
+enum KNNAssert {
+    /// Array equality that reports the first differing slot as (query, rank) instead of printing both arrays.
+    static func same<T: Equatable>(
+        _ actual: [T], _ expected: [T], k: Int, _ label: String,
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        guard actual != expected else { return }
+        guard actual.count == expected.count else {
+            XCTFail("\(label): \(actual.count) values, expected \(expected.count)", file: file, line: line)
+            return
+        }
+        let slot = zip(actual, expected).enumerated().first { $0.element.0 != $0.element.1 }!.offset
+        let differing = zip(actual, expected).filter { $0 != $1 }.count
+        XCTFail("\(label): \(differing) of \(actual.count) slots differ; first at query \(slot / k) rank \(slot % k): "
+                + "got \(actual[slot]), expected \(expected[slot])", file: file, line: line)
+    }
+}
