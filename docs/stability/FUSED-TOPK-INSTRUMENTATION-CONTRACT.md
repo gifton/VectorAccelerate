@@ -38,6 +38,16 @@ from eight retained candidates per thread and gains no exact-global-top-K guaran
 The fixed public geometry remains 256 threads; tests additionally cover complete SIMD
 widths 32, 64, 96 and 128. Partial-SIMD support is not established by this change.
 
+**Update, 22 November 2026: routing.** The paragraph above describes the fused kernel, and
+that part still holds: it serves K≤8 and D≤768 with 256 threads. What changed is who is sent
+to it. The 768-dimension limit used to be applied to every kernel route by
+`FusedL2TopKParameters.init`; it now belongs to the fused route alone. `execute()` serves any
+shape the fused kernel cannot, a dimension above 768 as well as a K above 8, through an exact
+two-pass route, up to 4,096 dimensions. `FusedL2TopKKernel.fusedRouteCanServe(dimension:k:)`
+is the one place that states the fused limits, `FusedL2TopKCapabilityTests
+.testShaderLimitsMatchSwiftCapabilityConstants` holds them equal to the shader's, and
+`FusedL2TopKRouteMatrixTests` covers every route on every shipped library.
+
 Measured static footprint is now **6,160 bytes normally and 12,308 bytes instrumented**,
 for both plugin and runtime compilation in debug. Compiler alignment means reported
 rounded values need not have an exact 2:1 ratio. These measurements are not a universal
@@ -64,6 +74,13 @@ Repeat with `-c release` for runtime compilation. The skip expression excludes t
 without-distance methods from this diagnostic run; it does not change or disable tests
 in the normal suite. Full normal debug/release gates include those methods. Exact final
 counts and evidence are recorded in AUDIT-3 slice 34.
+
+Since 22 November 2026 the `--skip` is no longer needed: see "Indices-only fused dispatch"
+below. Two things about running these commands today. Runtime compilation is reached with
+`--build-system native`; under the default build system the bundle carries no shader
+sources. And both variables have to be set together: `MTL_SHADER_VALIDATION=1` on its own
+crashes any process that creates a `Metal4Context`, before a kernel runs. That was observed
+on 22 November 2026 at `dd598e5` on macOS 27.0.1; its cause has not been determined.
 
 ## Performance boundary
 
@@ -106,13 +123,27 @@ reproduces the failure and compares three throwaway remedies. The
 reuse with the existing small/large-K split, fitting at 32,768 instrumented bytes.
 Additional headroom and broader performance evaluation remain deferred.
 
-**Indices-only fused dispatch has a separate pre-existing binding failure.**
-`includeDistances: false` leaves buffer(3) unbound. API validation rejects it despite the
-shader's null check. A standalone reproduction using the original shader, with API
-validation alone, reported the missing `result_distances` binding and exited with
-SIGABRT. The existing `testWithoutDistances` public regression reaches the same failure.
-This slice does not change its ABI or optional-output policy. The previously recorded
-unary elementwise `input_b` binding failure also remains open.
+**Indices-only fused dispatch had a separate pre-existing binding failure. Closed on
+22 November 2026.** `includeDistances: false` left buffer(3) unbound. API validation rejects
+that despite the shader's null check: a standalone reproduction using the original shader,
+with API validation alone, reported the missing `result_distances` binding and exited with
+SIGABRT, and the existing `testWithoutDistances` public regression reached the same failure.
+
+The host now always binds a distances buffer on the fused route. `execute()` allocates the
+full `numQueries × k` buffer itself, holds it until the GPU work has finished, and returns
+`distances: nil` when the caller asked for indices only. `encode(into:)` with a nil
+`outputDistances` binds a scratch buffer of the same size; that one lives through the
+command buffer's retained references, so a caller encoding into a command buffer with
+unretained references must pass a buffer. The buffer is full size, so no flag is needed and
+the shader cannot write past it. The shader's argument list and its null test are unchanged.
+`FusedL2TopKRoutePolicyTests.testFusedRouteWithoutDistancesBindsDistances` and
+`.testEncodeWithNilDistancesBindsScratch` ran under `MTL_DEBUG_LAYER=1` and under
+`MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1`, in debug, against both packaged libraries and
+the runtime-compiled one. Without the fix they abort under `MTL_DEBUG_LAYER=1`; without
+validation they pass either way. `FusedL2TopKKernelTests.testWithoutDistances`, which runs
+on the library the build loads, no longer aborts under those variables either.
+
+The previously recorded unary elementwise `input_b` binding failure remains open.
 
 Evidence: `/private/tmp/va-fused-instrumentation/2026-09-14/` contains baseline/fixed
 probes, minimal-array matrix, red/green tests, paired benchmark, independent reviews,
