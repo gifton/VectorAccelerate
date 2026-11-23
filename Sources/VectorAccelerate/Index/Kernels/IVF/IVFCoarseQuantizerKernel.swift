@@ -62,6 +62,14 @@ public final class IVFCoarseQuantizerKernel: @unchecked Sendable, Metal4Kernel {
 
     // MARK: - Encode API
 
+    /// The largest `nprobe` the fused encode path serves, at a dimension it serves.
+    ///
+    /// Derived from the fused route's limit so the two cannot disagree
+    /// (`FusedL2TopKCapabilityTests.testDeprecatedMaxFusedNprobeIsTheFusedRouteLimit`). On its own it is
+    /// not enough to choose a path, because the fused route also has a dimension limit.
+    @available(*, deprecated, message: "The fused encode path also depends on the dimension. Ask FusedL2TopKKernel.fusedRouteCanServe(dimension:k:) with k = nprobe.")
+    public static var maxFusedNprobe: Int { FusedL2TopKParameters.fusedRouteMaxK }
+
     /// Encode coarse quantization into an existing encoder.
     ///
     /// This method allows fusing coarse quantization with other operations
@@ -78,10 +86,9 @@ public final class IVFCoarseQuantizerKernel: @unchecked Sendable, Metal4Kernel {
     ///   - dimension: Vector dimension
     ///   - nprobe: Number of nearest centroids to find per query
     /// - Returns: Encoding result for profiling
-    /// Maximum nprobe value supported by the fused encode path.
-    /// For nprobe > 8, use `findNearestCentroids()` instead which handles larger K values.
-    public static let maxFusedNprobe = 8
-
+    /// - Throws: `IndexError.invalidInput` when the fused route cannot serve the dimension and `nprobe`
+    ///   (`FusedRouteCallerTests.testCoarseQuantizerEncodeThrowsExactlyWhenTheFusedRouteCannotServe`).
+    ///   `findNearestCentroids()` serves every supported shape.
     @discardableResult
     public func encode(
         into encoder: any MTLComputeCommandEncoder,
@@ -94,10 +101,12 @@ public final class IVFCoarseQuantizerKernel: @unchecked Sendable, Metal4Kernel {
         dimension: Int,
         nprobe: Int
     ) throws -> Metal4EncodingResult {
-        // The fused L2 TopK shader only supports K <= 8
-        guard nprobe <= Self.maxFusedNprobe else {
+        // This entry shares its encoder with other work, so it can only be the fused route. Whether the
+        // fused route serves a shape is answered in one place, and it depends on the dimension as well
+        // as on nprobe.
+        guard FusedL2TopKKernel.fusedRouteCanServe(dimension: dimension, k: nprobe) else {
             throw IndexError.invalidInput(
-                message: "nprobe (\(nprobe)) exceeds maximum for fused encode path (\(Self.maxFusedNprobe)). Use findNearestCentroids() for nprobe > 8."
+                message: "the fused encode path serves dimension <= \(FusedL2TopKParameters.fusedRouteMaxDimension) and nprobe <= \(FusedL2TopKParameters.fusedRouteMaxK); got dimension \(dimension), nprobe \(nprobe). Use findNearestCentroids(), which serves every supported shape."
             )
         }
 
@@ -169,7 +178,8 @@ public final class IVFCoarseQuantizerKernel: @unchecked Sendable, Metal4Kernel {
             listIndices: result.indices,
             listDistances: result.distances!,
             numQueries: numQueries,
-            nprobe: nprobe
+            nprobe: nprobe,
+            route: result.route
         )
     }
 

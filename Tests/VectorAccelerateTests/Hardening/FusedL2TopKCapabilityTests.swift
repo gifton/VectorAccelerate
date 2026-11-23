@@ -179,5 +179,14 @@ final class FusedL2TopKCapabilityTests: XCTestCase {
         // The fused kernel's public k limit is the standard selector's.
         XCTAssertEqual(FusedL2TopKParameters.maxK, TopKParameters.maxK)
         XCTAssertEqual(FusedL2TopKParameters.maxK, Metal4WarpSelectionConfig.maxBatchK)
+
+    }
+
+    /// `IVFCoarseQuantizerKernel.maxFusedNprobe` was a second copy of the fused route's k limit. It is
+    /// deprecated and derived from the limit, so it cannot disagree with it.
+    @available(*, deprecated, message: "reads the deprecated IVFCoarseQuantizerKernel.maxFusedNprobe on purpose")
+    func testDeprecatedMaxFusedNprobeIsTheFusedRouteLimit() {
+        XCTAssertEqual(IVFCoarseQuantizerKernel.maxFusedNprobe, FusedL2TopKParameters.fusedRouteMaxK)
+        XCTAssertEqual(IVFCoarseQuantizerKernel.maxFusedNprobe, 8)
     }
 }

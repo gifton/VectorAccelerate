@@ -265,6 +265,11 @@ public struct IVFSearchResult: Sendable {
     /// Breakdown of phase timings (if profiling enabled)
     public let phaseTimings: IVFPhaseTimings?
 
+    /// The kernel route that served coarse quantisation: `.fused` when it shared one encoder with the list
+    /// search, otherwise the route `FusedL2TopKKernel.execute` took for it
+    /// (`FusedRouteCallerTests.testIVFCoarsePathFollowsTheCapabilityQuery`).
+    public let coarseQuantizationRoute: FusedL2TopKRoute
+
     /// Extract results for a specific query.
     public func results(for queryIndex: Int) -> [(index: Int, distance: Float)] {
         guard queryIndex < numQueries else { return [] }
@@ -326,6 +331,9 @@ public struct IVFCoarseResult: Sendable {
 
     /// Number of lists probed per query
     public let nprobe: Int
+
+    /// The kernel route `FusedL2TopKKernel.execute` took to find the centroids.
+    public let route: FusedL2TopKRoute
 
     /// Get selected lists for a query.
     public func selectedLists(for queryIndex: Int) -> [Int] {

@@ -373,14 +373,18 @@ public final class IVFSearchPipeline: @unchecked Sendable {
             maxCandidatesPerQuery: structure.totalVectors
         )
 
-        // === DISPATCH: Choose fused or non-fused path based on nprobe ===
-        // The fused L2 TopK shader only supports K <= 8. For nprobe > 8, we need
-        // to use the two-pass fallback which requires a separate command buffer.
+        // === DISPATCH: one encoder for both phases when the fused route can serve coarse quantization ===
+        // Whether it can is answered by FusedL2TopKKernel.fusedRouteCanServe, which depends on the
+        // dimension as well as on nprobe. This used to be decided here from a private copy of the
+        // constant 8, on nprobe alone. Otherwise coarse quantization runs through execute(), which
+        // picks an exact two-pass route and needs its own command buffer. The result reports which
+        // (FusedRouteCallerTests.testIVFCoarsePathFollowsTheCapabilityQuery).
         let fusedSearchStart = CACurrentMediaTime()
-        let fusedMaxK = 8  // Matches FusedL2TopKKernel.fusedMaxK
+        let coarseRoute: FusedL2TopKRoute
 
-        if nprobe <= fusedMaxK {
-            // FUSED PATH: Single command buffer for both phases (nprobe <= 8)
+        if FusedL2TopKKernel.fusedRouteCanServe(dimension: dimension, k: nprobe) {
+            coarseRoute = .fused
+            // FUSED PATH: Single command buffer for both phases
             try await context.executeAndWait { [self] _, encoder in
                 // Phase 1: Coarse Quantization (find nprobe nearest centroids)
                 try self.coarseQuantizer.encode(
@@ -410,8 +414,8 @@ public final class IVFSearchPipeline: @unchecked Sendable {
                 )
             }
         } else {
-            // NON-FUSED PATH: Separate command buffers for nprobe > 8
-            // Phase 1: Coarse Quantization using execute() which handles K > 8
+            // NON-FUSED PATH: Separate command buffers
+            // Phase 1: Coarse Quantization using execute(), which routes any supported shape
             let coarseResult = try await coarseQuantizer.findNearestCentroids(
                 queries: queryBuffer,
                 centroids: structure.centroids,
@@ -420,6 +424,7 @@ public final class IVFSearchPipeline: @unchecked Sendable {
                 dimension: dimension,
                 nprobe: nprobe
             )
+            coarseRoute = coarseResult.route
 
             // Copy results to our pre-allocated buffers
             memcpy(coarseListIndices.contents(), coarseResult.listIndices.contents(), coarseIndicesSize)
@@ -563,7 +568,8 @@ public final class IVFSearchPipeline: @unchecked Sendable {
             numQueries: numQueries,
             k: k,
             executionTime: totalTime,
-            phaseTimings: phaseTimings
+            phaseTimings: phaseTimings,
+            coarseQuantizationRoute: coarseRoute
         )
     }
 

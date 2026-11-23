@@ -1,0 +1,224 @@
+//
+//  FusedRouteCallerTests.swift
+//  VectorAccelerateTests
+//
+//  The callers of `FusedL2TopKKernel` that its old 768-dimension guard shielded (consumer port, work order
+//  item 3.1, "what the guard has been shielding"). A routing change re-derives reachability for everything
+//  the gate stood in front of, so each caller is checked here against a CPU reference, on every library the
+//  build ships, with the kernel route asserted.
+//
+//  IVF. The search pipeline shares one encoder between coarse quantisation and list search when the fused
+//  route can serve coarse quantisation, and otherwise runs coarse quantisation through `execute`. That
+//  choice used to be made twice from two private copies of the constant 8 (`IVFSearchPipeline` and
+//  `IVFCoarseQuantizerKernel.maxFusedNprobe`), on `nprobe` alone. Both now ask
+//  `FusedL2TopKKernel.fusedRouteCanServe(dimension:k:)`.
+//
+
+import XCTest
+@preconcurrency import Metal
+@testable import VectorAccelerate
+
+// MARK: - IVF fixture
+
+/// An integer IVF structure with its exact reference.
+///
+/// Twelve centroids with entries in 0...2. List `c` holds `listSizes[c]` vectors, each its centroid with one
+/// coordinate raised by 0, 1 or 2, so vectors of one list are close to their centroid and to each other, with
+/// ties and duplicates. One list is empty on purpose. Query `q` is centroid `(q * 5 + 1) % 12` with one
+/// coordinate raised by 1. Every squared distance is an integer far below 2^24, so the GPU result can be
+/// compared bit for bit whatever order it sums in.
+struct IVFExactFixture {
+    static let listSizes = [0, 1, 3, 5, 7, 9, 11, 2, 4, 6, 8, 10]
+
+    let dimension: Int
+    let centroids: [[Float]]
+    let lists: [[[Float]]]
+    let queries: [[Float]]
+
+    init(dimension: Int, queryCount: Int = 3, seed: UInt64) {
+        var rng = TestRNG(seed: seed)
+        self.dimension = dimension
+        let centroids: [[Float]] = (0..<Self.listSizes.count).map { _ in
+            (0..<dimension).map { _ in Float(rng.nextInt(in: 0...2)) }
+        }
+        self.centroids = centroids
+        self.lists = Self.listSizes.enumerated().map { c, size in
+            (0..<size).map { v in
+                var row = centroids[c]
+                row[(c * 13 + v * 7) % dimension] += Float(v % 3)
+                return row
+            }
+        }
+        self.queries = (0..<queryCount).map { q in
+            var row = centroids[(q * 5 + 1) % centroids.count]
+            row[(q * 11 + 3) % dimension] += 1
+            return row
+        }
+    }
+
+    /// The structure on buffers this fixture owns: CSR list offsets, vectors in list order, and each
+    /// vector's flat position as its index, the layout `IVFSearchPipeline.prepareIndexStructure` produces.
+    ///
+    /// Built here and not with `prepareIndexStructure` because that function, as found while writing these
+    /// tests, takes its four buffers from the context's buffer pool and lets the pool leases end when it
+    /// returns. The pool recycles them at its next acquisition, which is the first thing `search` does, so
+    /// the list-search kernel reads offsets and indices from storage being reused for outputs: indices came
+    /// back as 1065353216, the bit pattern of 1.0. That is a defect of its own, older than and separate
+    /// from the routing work these tests cover, and it was reported to the owner instead of being folded in
+    /// here. The index's own IVF path (`IVFStructure.prepareGPUStructure`) allocates outside the pool, as
+    /// this does.
+    func gpuStructure(device: any MTLDevice) throws -> IVFGPUIndexStructure {
+        let flatVectors = lists.flatMap { $0 }
+        var offsets: [UInt32] = [0]
+        for list in lists { offsets.append(offsets[offsets.count - 1] + UInt32(list.count)) }
+        let positions = (0..<flatVectors.count).map { UInt32($0) }
+        return IVFGPUIndexStructure(
+            centroids: try KNNBuffers.make(centroids, device: device),
+            numCentroids: centroids.count,
+            listVectors: try KNNBuffers.make(flatVectors, device: device),
+            vectorIndices: try XCTUnwrap(device.makeBuffer(
+                bytes: positions, length: positions.count * MemoryLayout<UInt32>.stride, options: .storageModeShared)),
+            listOffsets: try XCTUnwrap(device.makeBuffer(
+                bytes: offsets, length: offsets.count * MemoryLayout<UInt32>.stride, options: .storageModeShared)),
+            totalVectors: flatVectors.count,
+            dimension: dimension)
+    }
+
+    /// Flat `[queryCount × k]` indices and distances of an exact IVF search: the `nprobe` nearest centroids
+    /// by (distance, centroid index), then the top `k` of the vectors in their lists by (distance, flat
+    /// index), padded with (sentinel, +infinity). A flat index is the vector's position in list order.
+    func expected(nprobe: Int, k: Int) -> (indices: [UInt32], distances: [Float]) {
+        func squaredDistance(_ a: [Float], _ b: [Float]) -> Float {
+            var sum = 0
+            for d in 0..<dimension {
+                let diff = Int(Int32(exactly: a[d])!) - Int(Int32(exactly: b[d])!)
+                sum += diff * diff
+            }
+            precondition(sum < 1 << 24, "squared distance \(sum) is not exact in Float32 sums")
+            return Float(sum)
+        }
+        func ordered(_ a: KNNReference.Entry, _ b: KNNReference.Entry) -> Bool {
+            a.distance != b.distance ? a.distance < b.distance : a.index < b.index
+        }
+
+        var listStart: [Int] = []
+        var running = 0
+        for list in lists { listStart.append(running); running += list.count }
+
+        var indices: [UInt32] = []
+        var distances: [Float] = []
+        for query in queries {
+            let coarse: [KNNReference.Entry] = centroids.enumerated()
+                .map { (index: UInt32($0.offset), distance: squaredDistance(query, $0.element)) }
+                .sorted(by: ordered)
+            var candidates: [KNNReference.Entry] = []
+            for probe in coarse.prefix(nprobe) {
+                let c = Int(probe.index)
+                for (v, vector) in lists[c].enumerated() {
+                    candidates.append((index: UInt32(listStart[c] + v), distance: squaredDistance(query, vector)))
+                }
+            }
+            let top = KNNReference.topK(candidates.sorted(by: ordered), k: k)
+            indices.append(contentsOf: top.indices)
+            distances.append(contentsOf: top.distances)
+        }
+        return (indices, distances)
+    }
+}
+
+// MARK: - Tests
+
+@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 3.0, *)
+final class FusedRouteCallerTests: XCTestCase {
+
+    // MARK: - IVF
+
+    /// Runs one IVF search and holds it to the fixture's reference and to the expected coarse route.
+    private func assertIVFSearch(
+        context: Metal4Context, fixture: IVFExactFixture, nprobe: Int, k: Int,
+        expectedCoarseRoute: FusedL2TopKRoute, _ label: String,
+        file: StaticString = #filePath, line: UInt = #line
+    ) async throws {
+        let configuration = IVFSearchConfiguration(
+            numCentroids: fixture.centroids.count, nprobe: nprobe, dimension: fixture.dimension)
+        let pipeline = try await IVFSearchPipeline(context: context, configuration: configuration)
+        let structure = try fixture.gpuStructure(device: context.device.rawDevice)
+
+        let result = try await pipeline.search(queries: fixture.queries, structure: structure, k: k)
+
+        XCTAssertEqual(result.coarseQuantizationRoute, expectedCoarseRoute, "\(label): coarse route", file: file, line: line)
+        let slots = fixture.queries.count * k
+        let expected = fixture.expected(nprobe: nprobe, k: k)
+        KNNAssert.same(KNNBuffers.read(result.indices, as: UInt32.self, count: slots), expected.indices,
+                       k: k, "\(label): indices", file: file, line: line)
+        KNNAssert.same(KNNBuffers.read(result.distances, as: Float.self, count: slots).map(\.bitPattern),
+                       expected.distances.map(\.bitPattern), k: k, "\(label): distance bit patterns", file: file, line: line)
+    }
+
+    /// At 768 dimensions and below the choice is what it always was: `nprobe` of 8 shares the encoder
+    /// (fused), `nprobe` of 9 goes through `execute` (two passes, warp selection). What is new is that the
+    /// result says which, and that the pipeline asked the capability query to decide.
+    func testIVFCoarsePathFollowsTheCapabilityQuery() async throws {
+        try await ShippedKernelContexts.forEach { context, library in
+            for dimension in [64, 768] {
+                let fixture = IVFExactFixture(dimension: dimension, seed: 23)
+                for (nprobe, route) in [(8, FusedL2TopKRoute.fused), (9, FusedL2TopKRoute.twoPassWarpSelection)] {
+                    XCTAssertEqual(FusedL2TopKKernel.fusedRouteCanServe(dimension: dimension, k: nprobe), route == .fused)
+                    try await assertIVFSearch(
+                        context: context, fixture: fixture, nprobe: nprobe, k: 5,
+                        expectedCoarseRoute: route, "\(library), dimension \(dimension), nprobe \(nprobe)")
+                }
+            }
+        }
+    }
+
+    /// Whether `IVFCoarseQuantizerKernel.encode` throws for (dimension, nprobe), driven on a real encoder.
+    private func coarseEncodeThrows(
+        context: Metal4Context, kernel: IVFCoarseQuantizerKernel, dimension: Int, nprobe: Int
+    ) async throws -> Bool {
+        let device = context.device.rawDevice
+        let fixture = IVFExactFixture(dimension: dimension, seed: 29)
+        let queries = try KNNBuffers.make(fixture.queries, device: device)
+        let centroids = try KNNBuffers.make(fixture.centroids, device: device)
+        let slots = fixture.queries.count * nprobe
+        let indices = try KNNBuffers.filled(UInt32(0xDEAD_BEEF), count: slots, device: device)
+        let distances = try KNNBuffers.filled(Float(12345), count: slots, device: device)
+        let queryCount = fixture.queries.count, centroidCount = fixture.centroids.count
+        do {
+            try await context.executeAndWait { _, encoder in
+                try kernel.encode(
+                    into: encoder, queries: queries, centroids: centroids,
+                    outputIndices: indices, outputDistances: distances,
+                    numQueries: queryCount, numCentroids: centroidCount,
+                    dimension: dimension, nprobe: nprobe)
+            }
+            return false
+        } catch is IndexError {
+            // Nothing may have been written by a refused encode.
+            XCTAssertEqual(KNNBuffers.read(indices, as: UInt32.self, count: slots),
+                           [UInt32](repeating: 0xDEAD_BEEF, count: slots), "dimension \(dimension), nprobe \(nprobe)")
+            return true
+        }
+    }
+
+    /// The coarse quantiser's `encode` shares an encoder with other work, so it can only be the fused route.
+    /// It must throw exactly when the fused route cannot serve the shape, and say so through the same query
+    /// everything else uses.
+    func testCoarseQuantizerEncodeThrowsExactlyWhenTheFusedRouteCannotServe() async throws {
+        try await ShippedKernelContexts.forEach { context, library in
+            let kernel = try await IVFCoarseQuantizerKernel(context: context)
+            let cases: [(dimension: Int, nprobe: Int, throwsError: Bool)] = [
+                (64, 8, false), (64, 9, true), (768, 8, false), (768, 9, true),
+            ]
+            for testCase in cases {
+                let threw = try await coarseEncodeThrows(
+                    context: context, kernel: kernel, dimension: testCase.dimension, nprobe: testCase.nprobe)
+                let label = "\(library), dimension \(testCase.dimension), nprobe \(testCase.nprobe)"
+                XCTAssertEqual(threw, testCase.throwsError, label)
+                XCTAssertEqual(
+                    threw, !FusedL2TopKKernel.fusedRouteCanServe(dimension: testCase.dimension, k: testCase.nprobe),
+                    "\(label): encode and the capability query disagree")
+            }
+        }
+    }
+}
