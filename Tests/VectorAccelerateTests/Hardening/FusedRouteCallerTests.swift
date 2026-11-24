@@ -556,33 +556,39 @@ final class FusedRouteCallerTests: XCTestCase {
 
     // MARK: - IVF coarse encode
 
-    /// Whether `IVFCoarseQuantizerKernel.encode` throws for (dimension, nprobe), driven on a real encoder.
-    private func coarseEncodeThrows(
+    /// Drives `IVFCoarseQuantizerKernel.encode` for (dimension, nprobe) on a real encoder, three queries
+    /// against twelve centroids. Returns the message it refused with, or nil when it encoded.
+    ///
+    /// The command buffer is committed whether or not it threw (`RefusedEncode`), so a refusal that came
+    /// after the dispatch had been encoded would overwrite the poison in the outputs.
+    private func coarseEncodeRefusal(
         context: Metal4Context, kernel: IVFCoarseQuantizerKernel, dimension: Int, nprobe: Int
-    ) async throws -> Bool {
+    ) throws -> String? {
         let device = context.device.rawDevice
-        let fixture = IVFExactFixture(dimension: dimension, seed: 29)
-        let queries = try KNNBuffers.make(fixture.queries, device: device)
-        let centroids = try KNNBuffers.make(fixture.centroids, device: device)
-        let slots = fixture.queries.count * nprobe
+        let queryCount = 3, centroidCount = 12
+        let queries = try KNNBuffers.filled(Float(1), count: queryCount * dimension, device: device)
+        let centroids = try KNNBuffers.filled(Float(2), count: centroidCount * dimension, device: device)
+        let slots = queryCount * max(nprobe, 1)
         let indices = try KNNBuffers.filled(UInt32(0xDEAD_BEEF), count: slots, device: device)
         let distances = try KNNBuffers.filled(Float(12345), count: slots, device: device)
-        let queryCount = fixture.queries.count, centroidCount = fixture.centroids.count
-        do {
-            try await context.executeAndWait { _, encoder in
-                try kernel.encode(
-                    into: encoder, queries: queries, centroids: centroids,
-                    outputIndices: indices, outputDistances: distances,
-                    numQueries: queryCount, numCentroids: centroidCount,
-                    dimension: dimension, nprobe: nprobe)
-            }
-            return false
-        } catch is IndexError {
-            // Nothing may have been written by a refused encode.
-            XCTAssertEqual(KNNBuffers.read(indices, as: UInt32.self, count: slots),
-                           [UInt32](repeating: 0xDEAD_BEEF, count: slots), "dimension \(dimension), nprobe \(nprobe)")
-            return true
+        let thrown = try RefusedEncode.commit(on: context) { encoder in
+            try kernel.encode(
+                into: encoder, queries: queries, centroids: centroids,
+                outputIndices: indices, outputDistances: distances,
+                numQueries: queryCount, numCentroids: centroidCount,
+                dimension: dimension, nprobe: nprobe)
         }
+        guard let thrown else { return nil }
+        let place = "dimension \(dimension), nprobe \(nprobe)"
+        XCTAssertEqual(KNNBuffers.read(indices, as: UInt32.self, count: slots),
+                       [UInt32](repeating: 0xDEAD_BEEF, count: slots), "\(place): nothing may be written")
+        XCTAssertEqual(KNNBuffers.read(distances, as: Float.self, count: slots),
+                       [Float](repeating: 12345, count: slots), "\(place): nothing may be written")
+        guard let error = thrown as? IndexError, case let .invalidInput(message) = error else {
+            XCTFail("\(place): threw \(thrown), not IndexError.invalidInput")
+            return "\(thrown)"
+        }
+        return message
     }
 
     /// The coarse quantiser's `encode` shares an encoder with other work, so it can only be the fused route.
@@ -597,13 +603,33 @@ final class FusedRouteCallerTests: XCTestCase {
                 (769, 8, true), (769, 9, true), (769, 1, true),
             ]
             for testCase in cases {
-                let threw = try await coarseEncodeThrows(
+                let refusal = try coarseEncodeRefusal(
                     context: context, kernel: kernel, dimension: testCase.dimension, nprobe: testCase.nprobe)
                 let label = "\(library), dimension \(testCase.dimension), nprobe \(testCase.nprobe)"
-                XCTAssertEqual(threw, testCase.throwsError, label)
+                XCTAssertEqual(refusal != nil, testCase.throwsError, label)
                 XCTAssertEqual(
-                    threw, !FusedL2TopKKernel.fusedRouteCanServe(dimension: testCase.dimension, k: testCase.nprobe),
+                    refusal != nil, !FusedL2TopKKernel.fusedRouteCanServe(dimension: testCase.dimension, k: testCase.nprobe),
                     "\(label): encode and the capability query disagree")
+                if let refusal {
+                    // The quantiser's own refusal, in its own terms. The fused kernel's `encode` behind it
+                    // would refuse the same shapes with a message about `k`; this one has to come first.
+                    XCTAssertTrue(refusal.contains("nprobe \(testCase.nprobe)") && refusal.contains("findNearestCentroids"),
+                                  "\(label): \(refusal)")
+                }
+            }
+
+            // A shape no kernel route serves is refused as that. Pointing its caller at
+            // findNearestCentroids() would send them to an entry that refuses it too.
+            let unservable: [(dimension: Int, nprobe: Int, says: String)] = [
+                (64, 0, "must be positive"), (64, 129, "129 exceeds"), (4097, 8, "dimension 4097 exceeds"),
+            ]
+            for testCase in unservable {
+                let refusal = try coarseEncodeRefusal(
+                    context: context, kernel: kernel, dimension: testCase.dimension, nprobe: testCase.nprobe)
+                let label = "\(library), dimension \(testCase.dimension), nprobe \(testCase.nprobe)"
+                let message = try XCTUnwrap(refusal, "\(label): must be refused")
+                XCTAssertTrue(message.contains(testCase.says), "\(label): \(message)")
+                XCTAssertFalse(message.contains("findNearestCentroids"), "\(label): \(message)")
             }
         }
     }

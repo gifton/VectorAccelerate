@@ -86,9 +86,11 @@ public final class IVFCoarseQuantizerKernel: @unchecked Sendable, Metal4Kernel {
     ///   - dimension: Vector dimension
     ///   - nprobe: Number of nearest centroids to find per query
     /// - Returns: Encoding result for profiling
-    /// - Throws: `IndexError.invalidInput` when the fused route cannot serve the dimension and `nprobe`
-    ///   (`FusedRouteCallerTests.testCoarseQuantizerEncodeThrowsExactlyWhenTheFusedRouteCannotServe`).
-    ///   `findNearestCentroids()` serves every supported shape.
+    /// - Throws: `IndexError.invalidInput` when no kernel route serves the shape at all, in the terms of
+    ///   `FusedL2TopKParameters`, and otherwise when the fused route cannot serve the dimension and
+    ///   `nprobe` (`FusedRouteCallerTests.testCoarseQuantizerEncodeThrowsExactlyWhenTheFusedRouteCannotServe`).
+    ///   `findNearestCentroids()` is not limited to the fused route. It does require `nprobe` to be at
+    ///   most the number of centroids, which this entry does not: the fused kernel pads the missing slots.
     @discardableResult
     public func encode(
         into encoder: any MTLComputeCommandEncoder,
@@ -101,21 +103,24 @@ public final class IVFCoarseQuantizerKernel: @unchecked Sendable, Metal4Kernel {
         dimension: Int,
         nprobe: Int
     ) throws -> Metal4EncodingResult {
-        // This entry shares its encoder with other work, so it can only be the fused route. Whether the
-        // fused route serves a shape is answered in one place, and it depends on the dimension as well
-        // as on nprobe.
-        guard FusedL2TopKKernel.fusedRouteCanServe(dimension: dimension, k: nprobe) else {
-            throw IndexError.invalidInput(
-                message: "the fused encode path serves dimension <= \(FusedL2TopKParameters.fusedRouteMaxDimension) and nprobe <= \(FusedL2TopKParameters.fusedRouteMaxK); got dimension \(dimension), nprobe \(nprobe). Use findNearestCentroids(), which serves every supported shape."
-            )
-        }
-
+        // A shape no kernel route serves (a count, dimension or nprobe that is not positive, or past the
+        // kernel's limits) is refused first and in those terms. Telling such a caller to use
+        // findNearestCentroids() would send them to an entry that refuses it too.
         let params = try FusedL2TopKParameters(
             numQueries: numQueries,
             numDataset: numCentroids,
             dimension: dimension,
             k: nprobe
         )
+
+        // This entry shares its encoder with other work, so it can only be the fused route. Whether the
+        // fused route serves a shape is answered in one place, and it depends on the dimension as well
+        // as on nprobe.
+        guard FusedL2TopKKernel.fusedRouteCanServe(dimension: dimension, k: nprobe) else {
+            throw IndexError.invalidInput(
+                message: "the fused encode path serves dimension <= \(FusedL2TopKParameters.fusedRouteMaxDimension) and nprobe <= \(FusedL2TopKParameters.fusedRouteMaxK); got dimension \(dimension), nprobe \(nprobe). Use findNearestCentroids(), which is not limited to the fused route."
+            )
+        }
 
         return try fusedL2TopK.encode(
             into: encoder,

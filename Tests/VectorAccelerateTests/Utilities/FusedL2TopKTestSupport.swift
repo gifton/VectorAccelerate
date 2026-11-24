@@ -268,6 +268,34 @@ enum KNNBuffers {
     }
 }
 
+// MARK: - A refused encode, committed
+
+enum RefusedEncode {
+    /// Runs `body` on the encoder of a command buffer this function owns, then ends the encoder, commits
+    /// and waits for the GPU, whether or not `body` threw. Returns what it threw.
+    ///
+    /// This is how to assert that an `encode` entry refuses a shape *before it encodes anything*. Poisoned
+    /// outputs show that only if the command buffer is committed afterwards.
+    /// `Metal4Context.executeAndWait` drops a command buffer whose closure threw, so through it the outputs
+    /// stay untouched even if the kernel had already encoded its dispatch, and a "nothing was written"
+    /// assertion made that way cannot fail.
+    static func commit(
+        on context: Metal4Context,
+        _ body: (any MTLComputeCommandEncoder) throws -> Void,
+        file: StaticString = #filePath, line: UInt = #line
+    ) throws -> (any Error)? {
+        let commandBuffer = try XCTUnwrap(context.makeCommandBufferUnsafe(), "no command buffer", file: file, line: line)
+        let encoder = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder(), "no compute encoder", file: file, line: line)
+        var thrown: (any Error)?
+        do { try body(encoder) } catch { thrown = error }
+        encoder.endEncoding()
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        XCTAssertNil(commandBuffer.error, "the command buffer failed", file: file, line: line)
+        return thrown
+    }
+}
+
 // MARK: - Exact comparison of one execute call
 
 /// An integer fixture with its buffers and its reference rows, built once and reused across `k`,
