@@ -503,6 +503,37 @@ final class FusedRouteCallerTests: XCTestCase {
         }
     }
 
+    /// The other ceiling. The search asks the kernel for `minSamples + 1` neighbours, one of them the point
+    /// itself, and the kernel serves at most 128, so `minSamples` stops at 127 however many points there
+    /// are. 128 used to get past this module's own check and fail inside the kernel's parameter type, as an
+    /// `IndexError` about "k 129", a number the caller never passed.
+    func testCoreDistancesServeMinSamplesOf127AndThrowAbove() async throws {
+        let fixture = KNNFixture.exactIntegers(queryCount: 130, datasetCount: 130, dimension: 6, selfJoin: true, seed: 73)
+        let rows = KNNReference.exactSortedRows(fixture)
+
+        try await ShippedKernelContexts.forEach { context, library in
+            let module = try await HDBSCANDistanceModule(context: context)
+
+            let result = try await module.computeMST(embeddings: fixture.dataset, minSamples: 127)
+            XCTAssertEqual(result.coreDistances.map(\.bitPattern), rows.map { $0[127].distance.squareRoot().bitPattern },
+                           "\(library), minSamples 127")
+            XCTAssertEqual(result.mst.edges.count, 129, "\(library), minSamples 127")
+
+            // 128 and 129 are below the point count, so only the kernel's limit refuses them.
+            for minSamples in [128, 129] {
+                do {
+                    _ = try await module.computeMST(embeddings: fixture.dataset, minSamples: minSamples)
+                    XCTFail("\(library), minSamples \(minSamples): expected an error")
+                } catch let error as VectorError {
+                    XCTAssertEqual(error.kind, .invalidData, "\(library), minSamples \(minSamples): \(error)")
+                    XCTAssertTrue("\(error)".contains("127"), "\(library), minSamples \(minSamples): \(error)")
+                } catch {
+                    XCTFail("\(library), minSamples \(minSamples): threw \(error), not VectorError.invalidInput")
+                }
+            }
+        }
+    }
+
     /// The step from neighbour rows to core distances, on its own. A row shorter than k + 1 means the
     /// search did not return what was asked for; that used to become a core distance of 0.
     func testShortNeighbourRowThrows() throws {

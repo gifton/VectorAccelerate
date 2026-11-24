@@ -99,12 +99,15 @@ public final class HDBSCANDistanceModule: @unchecked Sendable {
     ///
     /// - Parameters:
     ///   - embeddings: N×D embedding matrix (row-major)
-    ///   - minSamples: k value for core distance (default: 5). Must be between 1 and N − 1: the core
-    ///     distance is the distance to the k-th nearest other point. It is not clamped.
+    ///   - minSamples: k value for core distance (default: 5). Must be between 1 and N − 1, because the
+    ///     core distance is the distance to the k-th nearest other point, and at most 127, because the
+    ///     neighbour search returns at most 128 rows and one of them is the point itself. It is not
+    ///     clamped.
     /// - Returns: Core distances and MST result. An empty input returns an empty result.
     /// - Throws: `VectorError.invalidInput` when `minSamples` is below 1 or at or above the point count,
     ///   which includes every `minSamples` for a single point
-    ///   (`FusedRouteCallerTests.testCoreDistancesServeMinSamplesOfNMinus1AndThrowAtN`).
+    ///   (`FusedRouteCallerTests.testCoreDistancesServeMinSamplesOfNMinus1AndThrowAtN`), or above 127
+    ///   (`FusedRouteCallerTests.testCoreDistancesServeMinSamplesOf127AndThrowAbove`).
     public func computeMST(
         embeddings: [[Float]],
         minSamples: Int = 5
@@ -186,6 +189,11 @@ public final class HDBSCANDistanceModule: @unchecked Sendable {
     /// the farthest point" with no error, and returned zeros for a `k` of 0. Both are refused now
     /// (`FusedRouteCallerTests.testCoreDistancesServeMinSamplesOfNMinus1AndThrowAtN`). A single point has
     /// no other point, so no `k` is valid for it.
+    ///
+    /// The search below asks for `k + 1` rows and the kernel serves at most `FusedL2TopKParameters.maxK`,
+    /// so `k` also stops at `maxK − 1` = 127. A larger `k` used to pass the check above and fail inside the
+    /// kernel's parameter type, as an `IndexError` naming `k + 1`
+    /// (`FusedRouteCallerTests.testCoreDistancesServeMinSamplesOf127AndThrowAbove`).
     private func computeCoreDistances(
         embeddings: [[Float]],
         k: Int
@@ -194,6 +202,11 @@ public final class HDBSCANDistanceModule: @unchecked Sendable {
         guard k >= 1, k <= n - 1 else {
             throw VectorError.invalidInput(
                 "minSamples must be between 1 and pointCount − 1 (\(n - 1) for \(n) points), got \(k)"
+            )
+        }
+        guard k + 1 <= FusedL2TopKParameters.maxK else {
+            throw VectorError.invalidInput(
+                "minSamples must be at most \(FusedL2TopKParameters.maxK - 1): the neighbour search returns at most \(FusedL2TopKParameters.maxK) rows and one of them is the point itself; got \(k)"
             )
         }
 
@@ -211,10 +224,13 @@ public final class HDBSCANDistanceModule: @unchecked Sendable {
 
     /// The distance to the k-th nearest other point, per row of a self-join that includes the point itself.
     ///
-    /// Each row holds squared distances in ascending order with the point itself among the zeros, so entry
-    /// `k` is the k-th nearest other point; the root is taken here. A row shorter than `k + 1` means the
-    /// search did not return what was asked for. That used to leave the core distance at 0; it throws
-    /// (`FusedRouteCallerTests.testShortNeighbourRowThrows`).
+    /// For finite coordinates each row holds squared distances in ascending order with the point itself
+    /// among the zeros, so entry `k` is the k-th nearest other point; the root is taken here. A point with
+    /// a NaN or infinite coordinate is outside that: its distance to itself is NaN, which sorts last, so
+    /// its entry `k` is one rank further out than it should be. Non-finite input is not checked for here.
+    ///
+    /// A row shorter than `k + 1` means the search did not return what was asked for. That used to leave
+    /// the core distance at 0; it throws (`FusedRouteCallerTests.testShortNeighbourRowThrows`).
     ///
     /// Internal rather than private so that test can reach it: no valid input produces a short row.
     static func coreDistances(
