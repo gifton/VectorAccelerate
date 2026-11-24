@@ -9,8 +9,9 @@
 //    - unfiltered and batch search request `min(k + deletedCount, allocatedSlots)`;
 //    - filtered search starts at `min(2k, allocatedSlots)` and doubles.
 //  The kernel serves at most 128 neighbours, so the request throws once it passes 128 — for `k = 1` after 128
-//  deletions, and at once for a filtered `k` of 65. Deletion is lazy; nothing but an explicit `compact()`
-//  lowers `deletedCount`.
+//  deletions, at once for a filtered `k` of 65, and later for a smaller filtered `k` whose filter rejects
+//  enough rows that the doubling passes 128. Deletion is lazy; nothing but an explicit `compact()` lowers
+//  `deletedCount`.
 //
 //  The owner decided on 18 November 2026 that this is fixed by the commissioned nearest-neighbour redesign,
 //  not before. Until then the routing work around the kernel must leave these searches exactly as they are.
@@ -96,6 +97,25 @@ final class FlatIndexRequestSizeCharacterizationTests: XCTestCase {
         // k = 65: the first request is min(130, 130) = 130 neighbours.
         await assertThrowsInvalidInput(mentioning: "130", "filtered search with k = 65") {
             _ = try await index.search(query: [0, 0, 0, 0], k: 65) { _, _ in true }
+        }
+    }
+
+    /// The same throw for a small `k`, reached by doubling. With `k` = 5 the requests are 10, 20, 40, 80 and
+    /// then min(160, 130) = 130.
+    func testFilteredSearchThrowsWhenDoublingPasses128() async throws {
+        let (index, handles) = try await makeIndex()
+
+        // Five accepted rows among the 80 nearest: served on the fourth request.
+        let near = Set([handles[3], handles[25], handles[41], handles[42], handles[70]])
+        let served = try await index.search(query: [0, 0, 0, 0], k: 5) { handle, _ in near.contains(handle) }
+        XCTAssertEqual(served.results.map(\.id), [handles[3], handles[25], handles[41], handles[42], handles[70]])
+        // It stops reading at its fifth match, the 71st nearest row, which only the request for 80 returns.
+        XCTAssertEqual(served.candidatesSearched, 71)
+
+        // The fifth accepted row is the 101st nearest: the fifth request asks for 130 neighbours.
+        let far = Set([handles[3], handles[25], handles[41], handles[42], handles[100]])
+        await assertThrowsInvalidInput(mentioning: "130", "filtered search with k = 5 whose fifth match is the 101st row") {
+            _ = try await index.search(query: [0, 0, 0, 0], k: 5) { handle, _ in far.contains(handle) }
         }
     }
 }

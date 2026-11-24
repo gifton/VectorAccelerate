@@ -5,7 +5,9 @@
 //  The callers of `FusedL2TopKKernel` that its old 768-dimension guard shielded (consumer port, work order
 //  item 3.1, "what the guard has been shielding"). A routing change re-derives reachability for everything
 //  the gate stood in front of, so each caller is checked here against a CPU reference, on every library the
-//  build ships, with the kernel route asserted.
+//  build ships. The IVF tests also assert the kernel route coarse quantisation took, which the search result
+//  reports; the other callers do not expose a route, and for them the route is the one
+//  `FusedL2TopKRouteMatrixTests` pins for the same shape.
 //
 //  IVF. The search pipeline shares one encoder between coarse quantisation and list search when the fused
 //  route can serve coarse quantisation, and otherwise runs coarse quantisation through `execute`. That
@@ -27,33 +29,87 @@ import XCTest
 /// ties and duplicates. One list is empty on purpose. Query `q` is centroid `(q * 5 + 1) % 12` with one
 /// coordinate raised by 1. Every squared distance is an integer far below 2^24, so the GPU result can be
 /// compared bit for bit whatever order it sums in.
+///
+/// Planted vectors. Left like that, each query's nearest vectors all sit in the lists of its nearest one to
+/// four centroids, so a search with `nprobe` 8 and one with `nprobe` 9 have the same answer, and a coarse
+/// stage that got its fifth to ninth slot wrong would still pass. One query therefore has vectors planted
+/// in the lists of its 5th to 9th nearest centroids (ranks 4...8), closer to it than anything in its own
+/// list: two in the 9th nearest list, at squared distances 0 and 1, and one in each of the others, at 2, 3,
+/// 4 and 5. Its answer then depends on every one of those coarse slots, and differs between `nprobe` 7, 8
+/// and 9 (`FusedRouteCallerTests.testIVFFixtureAnswerDependsOnTheNinthCoarseSlot`). A rank that falls on
+/// the empty list is skipped, so that list stays empty; ranks 7 and 8 never fall on it, by choice of query.
 struct IVFExactFixture {
     static let listSizes = [0, 1, 3, 5, 7, 9, 11, 2, 4, 6, 8, 10]
+    /// Coarse ranks (0-based) whose lists receive planted vectors, with the squared distances planted there.
+    static let plantedSquaredDistances: [(rank: Int, squaredDistances: [Int])] = [
+        (8, [0, 1]), (7, [2]), (6, [3]), (5, [4]), (4, [5]),
+    ]
 
     let dimension: Int
     let centroids: [[Float]]
     let lists: [[[Float]]]
     let queries: [[Float]]
+    /// The query whose 5th to 9th nearest lists hold the planted vectors.
+    let plantedQuery: Int
 
-    init(dimension: Int, queryCount: Int = 3, seed: UInt64) {
+    /// `planting: false` leaves the planted vectors out. It exists for the fixture's own test, which
+    /// shows what they are for.
+    init(dimension: Int, queryCount: Int = 3, seed: UInt64, planting: Bool = true) {
         var rng = TestRNG(seed: seed)
         self.dimension = dimension
         let centroids: [[Float]] = (0..<Self.listSizes.count).map { _ in
             (0..<dimension).map { _ in Float(rng.nextInt(in: 0...2)) }
         }
         self.centroids = centroids
-        self.lists = Self.listSizes.enumerated().map { c, size in
+        var lists: [[[Float]]] = Self.listSizes.enumerated().map { c, size in
             (0..<size).map { v in
                 var row = centroids[c]
                 row[(c * 13 + v * 7) % dimension] += Float(v % 3)
                 return row
             }
         }
-        self.queries = (0..<queryCount).map { q in
+        let queries: [[Float]] = (0..<queryCount).map { q in
             var row = centroids[(q * 5 + 1) % centroids.count]
             row[(q * 11 + 3) % dimension] += 1
             return row
         }
+        self.queries = queries
+
+        // The first query whose 8th and 9th nearest centroids both have a list of their own.
+        let rankings = queries.map { Self.coarseRanking(of: $0, centroids: centroids) }
+        guard let planted = rankings.firstIndex(where: { Self.listSizes[$0[7]] > 0 && Self.listSizes[$0[8]] > 0 }) else {
+            preconditionFailure("seed \(seed) at \(dimension) dimensions: every query has the empty list as its 8th or 9th nearest; use another seed")
+        }
+        self.plantedQuery = planted
+        for (rank, squaredDistances) in Self.plantedSquaredDistances where planting {
+            let list = rankings[planted][rank]
+            guard Self.listSizes[list] > 0 else { continue }
+            for squaredDistance in squaredDistances {
+                // The query with `squaredDistance` distinct coordinates raised by 1.
+                var row = queries[planted]
+                for step in 0..<squaredDistance { row[(rank * 17 + step * 5 + 1) % dimension] += 1 }
+                lists[list].append(row)
+            }
+        }
+        self.lists = lists
+    }
+
+    private static func squaredDistance(_ a: [Float], _ b: [Float]) -> Int {
+        var sum = 0
+        for d in 0..<a.count {
+            let diff = Int(Int32(exactly: a[d])!) - Int(Int32(exactly: b[d])!)
+            sum += diff * diff
+        }
+        precondition(sum < 1 << 24, "squared distance \(sum) is not exact in Float32 sums")
+        return sum
+    }
+
+    /// Centroid indices by (squared distance to `query`, centroid index): the library's ordering.
+    static func coarseRanking(of query: [Float], centroids: [[Float]]) -> [Int] {
+        centroids.indices
+            .map { (index: $0, distance: squaredDistance(query, centroids[$0])) }
+            .sorted { $0.distance != $1.distance ? $0.distance < $1.distance : $0.index < $1.index }
+            .map(\.index)
     }
 
     /// The structure on buffers this fixture owns: CSR list offsets, vectors in list order, and each
@@ -88,15 +144,6 @@ struct IVFExactFixture {
     /// by (distance, centroid index), then the top `k` of the vectors in their lists by (distance, flat
     /// index), padded with (sentinel, +infinity). A flat index is the vector's position in list order.
     func expected(nprobe: Int, k: Int) -> (indices: [UInt32], distances: [Float]) {
-        func squaredDistance(_ a: [Float], _ b: [Float]) -> Float {
-            var sum = 0
-            for d in 0..<dimension {
-                let diff = Int(Int32(exactly: a[d])!) - Int(Int32(exactly: b[d])!)
-                sum += diff * diff
-            }
-            precondition(sum < 1 << 24, "squared distance \(sum) is not exact in Float32 sums")
-            return Float(sum)
-        }
         func ordered(_ a: KNNReference.Entry, _ b: KNNReference.Entry) -> Bool {
             a.distance != b.distance ? a.distance < b.distance : a.index < b.index
         }
@@ -108,14 +155,10 @@ struct IVFExactFixture {
         var indices: [UInt32] = []
         var distances: [Float] = []
         for query in queries {
-            let coarse: [KNNReference.Entry] = centroids.enumerated()
-                .map { (index: UInt32($0.offset), distance: squaredDistance(query, $0.element)) }
-                .sorted(by: ordered)
             var candidates: [KNNReference.Entry] = []
-            for probe in coarse.prefix(nprobe) {
-                let c = Int(probe.index)
+            for c in Self.coarseRanking(of: query, centroids: centroids).prefix(nprobe) {
                 for (v, vector) in lists[c].enumerated() {
-                    candidates.append((index: UInt32(listStart[c] + v), distance: squaredDistance(query, vector)))
+                    candidates.append((index: UInt32(listStart[c] + v), distance: Float(Self.squaredDistance(query, vector))))
                 }
             }
             let top = KNNReference.topK(candidates.sorted(by: ordered), k: k)
@@ -153,6 +196,50 @@ final class FusedRouteCallerTests: XCTestCase {
                        k: k, "\(label): indices", file: file, line: line)
         KNNAssert.same(KNNBuffers.read(result.distances, as: Float.self, count: slots).map(\.bitPattern),
                        expected.distances.map(\.bitPattern), k: k, "\(label): distance bit patterns", file: file, line: line)
+    }
+
+    /// Every (dimension, seed) the IVF tests below use. One list, so the fixture's own test covers them all.
+    private static let ivfFixtureCases: [(dimension: Int, seed: UInt64)] = [
+        (64, 23), (768, 23), (768, 43), (769, 43), (1024, 53), (2048, 53), (2049, 53), (4096, 53),
+    ]
+
+    /// The fixture's answer must depend on the coarse slots the tests are about. Without the planted
+    /// vectors a search with `nprobe` 8 and one with 9 have the same expected rows, so an IVF test built on
+    /// them could not tell a ninth coarse slot that was wrong, or never written, from a right one. With
+    /// them, 7, 8 and 9 all differ.
+    func testIVFFixtureAnswerDependsOnTheNinthCoarseSlot() {
+        for (dimension, seed) in Self.ivfFixtureCases {
+            let place = "dimension \(dimension), seed \(seed)"
+            let fixture = IVFExactFixture(dimension: dimension, seed: seed)
+            XCTAssertEqual(fixture.centroids.count, 12, place)
+            XCTAssertTrue(fixture.lists.contains { $0.isEmpty }, "\(place): no list is empty any more")
+            let ranking = IVFExactFixture.coarseRanking(
+                of: fixture.queries[fixture.plantedQuery], centroids: fixture.centroids)
+            let planted = IVFExactFixture.plantedSquaredDistances
+                .filter { IVFExactFixture.listSizes[ranking[$0.rank]] > 0 }
+                .map(\.squaredDistances.count).reduce(0, +)
+            XCTAssertGreaterThanOrEqual(planted, 3, "\(place): ranks 7 and 8 always receive their vectors")
+            XCTAssertEqual(fixture.lists.map(\.count).reduce(0, +), IVFExactFixture.listSizes.reduce(0, +) + planted, place)
+            for k in [5, 8] {
+                let seven = fixture.expected(nprobe: 7, k: k)
+                let eight = fixture.expected(nprobe: 8, k: k)
+                let nine = fixture.expected(nprobe: 9, k: k)
+                XCTAssertNotEqual(seven.indices, eight.indices, "\(place), k \(k): nprobe 7 and 8 give the same rows")
+                XCTAssertNotEqual(eight.indices, nine.indices, "\(place), k \(k): nprobe 8 and 9 give the same rows")
+                XCTAssertNotEqual(eight.distances, nine.distances, "\(place), k \(k): nprobe 8 and 9 give the same distances")
+                // The planted query's nearest under nprobe 9 is the vector planted at squared distance 0.
+                XCTAssertEqual(nine.distances[fixture.plantedQuery * k], 0, "\(place), k \(k)")
+            }
+        }
+
+        // What the planted vectors are for: without them these cases could not tell nprobe 8 from 9.
+        for (dimension, seed) in [(64, UInt64(23)), (768, 23), (768, 43), (769, 43)] {
+            let plain = IVFExactFixture(dimension: dimension, seed: seed, planting: false)
+            for k in [5, 8] {
+                XCTAssertEqual(plain.expected(nprobe: 8, k: k).indices, plain.expected(nprobe: 9, k: k).indices,
+                               "dimension \(dimension), seed \(seed), k \(k): the unplanted fixture already tells them apart")
+            }
+        }
     }
 
     /// At 768 dimensions and below the choice is what it always was: `nprobe` of 8 shares the encoder
@@ -335,6 +422,114 @@ final class FusedRouteCallerTests: XCTestCase {
         }
     }
 
+    /// Integer points in five tight groups that sit far apart.
+    ///
+    /// Every point is a shared base row (entries 0...2) with its group's three marker coordinates raised by
+    /// 6 (one near the start, one in the middle, one in the last five coordinates) and one coordinate of its
+    /// own raised by 1 or 2. Two points of one group are at squared distance 2, 5 or 8; two points of
+    /// different groups are at about 6 × 36 = 216. Squared distances are exact integers.
+    private struct GroupedPoints {
+        static let groupSizes = [20, 21, 19, 22, 19]
+
+        let points: [[Float]]
+        let group: [Int]
+        /// Exact squared distances, `[i][j]`.
+        let squared: [[Int]]
+
+        init(dimension: Int, seed: UInt64) {
+            var rng = TestRNG(seed: seed)
+            let base: [Float] = (0..<dimension).map { _ in Float(rng.nextInt(in: 0...2)) }
+            var points: [[Float]] = []
+            var group: [Int] = []
+            for (g, size) in Self.groupSizes.enumerated() {
+                for i in 0..<size {
+                    var row = base
+                    for marker in [g, dimension / 2 + g, dimension - 1 - g] { row[marker] += 6 }
+                    row[10 + (i * 7 + g * 3) % (dimension - 40)] += Float(1 + i % 2)
+                    points.append(row)
+                    group.append(g)
+                }
+            }
+            self.points = points
+            self.group = group
+            let integers = points.map { $0.map { Int(Int32(exactly: $0)!) } }
+            self.squared = integers.map { a in
+                integers.map { b in
+                    var sum = 0
+                    for d in 0..<dimension { sum += (a[d] - b[d]) * (a[d] - b[d]) }
+                    return sum
+                }
+            }
+        }
+    }
+
+    /// The spanning tree behind the core distances, on data where the tree kernel's own distances decide
+    /// the result.
+    ///
+    /// `testHDBSCANModuleAt1024Dimensions` cannot show a wrong tree kernel. For uniform points in a
+    /// thousand dimensions all distances are nearly equal, every mutual-reachability weight is one of the
+    /// two core distances, and the total follows from the core distances alone: with the tree kernel's
+    /// distance replaced by zero the total moves by less than that test's tolerance. Here the groups are
+    /// tight, so core distances are small (at most √8), and far apart, so the four edges that join the
+    /// groups weigh a distance of about √216. Each edge is held to the mutual reachability of its two
+    /// endpoints, and the total to Prim's algorithm on the exact weights.
+    ///
+    /// 1,023 and 1,025 are there because 1,024 is a multiple of every block size; the point count, 101, is
+    /// odd. The group markers include the last five coordinates, so a kernel that dropped the tail of a row
+    /// would get the joining edges wrong.
+    ///
+    /// Tolerance: a core distance is the correctly rounded root of an exact integer, taken on the CPU by
+    /// both sides, so it is compared bit for bit. An edge weight is the largest of two core distances and
+    /// the GPU's root of an exact integer; four units in the last place are allowed for that root.
+    func testHDBSCANTreeEdgesAreMutualReachabilityAbove768Dimensions() async throws {
+        let edgeTolerance = 4 * 0x1p-23
+        for dimension in [1023, 1024, 1025] {
+            let fixture = GroupedPoints(dimension: dimension, seed: 71)
+            let count = fixture.points.count
+            XCTAssertEqual(count, 101)
+
+            try await ShippedKernelContexts.forEach { context, library in
+                let module = try await HDBSCANDistanceModule(context: context)
+                for minSamples in [5, 16] {
+                    let label = "\(library), dimension \(dimension), minSamples \(minSamples)"
+                    let result = try await module.computeMST(embeddings: fixture.points, minSamples: minSamples)
+
+                    // Entry 0 of a sorted row is the point itself, so entry minSamples is its k-th nearest other point.
+                    let coreSquared = fixture.squared.map { $0.sorted()[minSamples] }
+                    XCTAssertEqual(result.coreDistances.map(\.bitPattern),
+                                   coreSquared.map { Float($0).squareRoot().bitPattern }, "\(label): core distances")
+                    let cores = coreSquared.map { Double($0).squareRoot() }
+                    let largestCore = cores.max() ?? 0
+                    XCTAssertLessThanOrEqual(largestCore, 8.0.squareRoot(), "\(label): a core distance left its group")
+
+                    func reachability(_ a: Int, _ b: Int) -> Double {
+                        max(cores[a], cores[b], Double(fixture.squared[a][b]).squareRoot())
+                    }
+
+                    let edges = result.mst.edges
+                    XCTAssertEqual(edges.count, count - 1, label)
+                    XCTAssertTrue(Metal4KernelTestHelpers.verifyConnected(edges: edges, n: count), label)
+                    var joining = 0
+                    for edge in edges {
+                        let expected = reachability(edge.source, edge.target)
+                        XCTAssertEqual(Double(edge.weight), expected, accuracy: expected * edgeTolerance,
+                                       "\(label): edge \(edge.source)–\(edge.target)")
+                        if fixture.group[edge.source] != fixture.group[edge.target] {
+                            joining += 1
+                            XCTAssertGreaterThan(Double(edge.weight), 4 * largestCore, "\(label): a joining edge weighs a core distance")
+                        }
+                    }
+                    // Five groups are joined by exactly four edges, and those weigh a distance, not a core distance.
+                    XCTAssertEqual(joining, GroupedPoints.groupSizes.count - 1, label)
+
+                    let reference = primTotalWeight(count: count, weight: reachability)
+                    XCTAssertEqual(Double(result.mst.totalWeight), reference,
+                                   accuracy: reference * (edgeTolerance + Double(count) * 0x1p-24), "\(label): tree weight")
+                }
+            }
+        }
+    }
+
     // MARK: - Flat index at 769 dimensions
 
     /// The three flat search paths of `AcceleratedVectorIndex` build `FusedL2TopKParameters` and call
@@ -361,10 +556,17 @@ final class FusedRouteCallerTests: XCTestCase {
             // Unfiltered: asks the kernel for k = 5.
             expect(try await index.search(query: fixture.queries[0], k: 5), rows[0].prefix(5), "\(library), unfiltered")
 
-            // Filtered: asks for 2k and doubles until five even rows have been seen.
-            let even = Set(handles.enumerated().filter { $0.offset % 2 == 0 }.map(\.element))
-            let filtered = try await index.search(query: fixture.queries[0], k: 5) { handle, _ in even.contains(handle) }
-            expect(filtered, rows[0].filter { $0.index % 2 == 0 }.prefix(5), "\(library), filtered")
+            // Filtered: asks for 2k = 10 and doubles until five accepted rows have been seen. The filter
+            // accepts the rows the reference ranks 1, 25, 41, 42 and 70 for this query and no others, so the
+            // fifth is found only when 80 have been fetched: the search asks the kernel for 10, 20, 40 and
+            // 80, which is warp selection twice and then standard selection twice, at 769 dimensions.
+            let acceptedRanks = [1, 25, 41, 42, 70]
+            let accepted = Set(acceptedRanks.map { handles[Int(rows[0][$0].index)] })
+            let filtered = try await index.search(query: fixture.queries[0], k: 5) { handle, _ in accepted.contains(handle) }
+            expect(filtered, acceptedRanks.map { rows[0][$0] }, "\(library), filtered")
+            // The search stops reading at its fifth match, the 71st nearest row, which only the request
+            // for 80 returns.
+            XCTAssertEqual(filtered.candidatesSearched, 71, "\(library), filtered: the request did not double to 80")
 
             // Batch: one call for all three queries.
             let batch = try await index.search(queries: fixture.queries, k: 5)
@@ -382,9 +584,13 @@ final class FusedRouteCallerTests: XCTestCase {
     /// the old guard shielded: with `k` = 1 it always took the fused route, and at 769 dimensions it threw.
     /// Driven directly, it must assign each vector to its nearest centroid, ties to the smaller index.
     func testKMeansFusedFallbackAt769Dimensions() async throws {
-        // Seven vectors as the queries, five centroids as the dataset.
-        let fixture = KNNFixture.exactIntegers(queryCount: 7, datasetCount: 5, dimension: 769, selfJoin: false, seed: 61)
+        // Seven vectors as the queries, twenty centroids as the dataset. Centroids 0 and 15 are the same row
+        // (and so are 3 and 18), so some vectors have two nearest centroids at the same distance and the
+        // smaller index has to win.
+        let fixture = KNNFixture.exactIntegers(queryCount: 7, datasetCount: 20, dimension: 769, selfJoin: false, seed: 61)
         let rows = KNNReference.exactSortedRows(fixture)
+        XCTAssertEqual(fixture.dataset[0], fixture.dataset[15])
+        XCTAssertTrue(rows.contains { $0[0].distance == $0[1].distance }, "no vector has a tie for its nearest centroid")
 
         try await ShippedKernelContexts.forEach { context, library in
             let kernel = try await KMeansAssignKernel(context: context)
@@ -392,7 +598,7 @@ final class FusedRouteCallerTests: XCTestCase {
             let result = try await kernel.assignFusedL2TopK(
                 vectors: try KNNBuffers.make(fixture.queries, device: device),
                 centroids: try KNNBuffers.make(fixture.dataset, device: device),
-                numVectors: 7, numCentroids: 5, dimension: 769, startTime: 0)
+                numVectors: 7, numCentroids: 20, dimension: 769, startTime: 0)
 
             XCTAssertEqual(KNNBuffers.read(result.assignments, as: UInt32.self, count: 7), rows.map { $0[0].index }, library)
             XCTAssertEqual(KNNBuffers.read(result.distances, as: Float.self, count: 7).map(\.bitPattern),

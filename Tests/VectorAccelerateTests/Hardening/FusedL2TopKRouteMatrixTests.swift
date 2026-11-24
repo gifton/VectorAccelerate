@@ -322,7 +322,9 @@ final class FusedL2TopKRouteMatrixTests: XCTestCase {
     /// NaN and infinite rows above 768 dimensions reach the all-pairs distance kernel, which is compiled
     /// with fast math, where a `k` of 8 used to reach the fused kernel. The library's ordering must hold:
     /// finite distances ascending, then +infinity, then NaN, ties to the smaller index, padding last.
-    /// The odd coordinate is placed once in the vectorised body of the sum and once in its scalar tail.
+    /// The odd coordinate is placed first and then last in the row. At 769 dimensions the last coordinate
+    /// is the scalar tail of the four-wide sum; at 4,096 it is the last lane of the last block. `k` of 8
+    /// and 9 select with the warp kernel and 33 with the standard one.
     func testNonFiniteRowsKeepTheLibraryOrderingAbove768Dimensions() async throws {
         let firstCoordinates: [Float] = [.nan, 2, 1, .infinity, 1, .nan]
         try await ShippedKernelContexts.forEach { context, library in
@@ -338,7 +340,7 @@ final class FusedL2TopKRouteMatrixTests: XCTestCase {
                     let queries = try KNNBuffers.make([[Float](repeating: 0, count: dimension)], device: device)
                     let rows = try KNNBuffers.make(dataset, device: device)
 
-                    for k in [8, 9] {
+                    for k in [8, 9, 33] {
                         let parameters = try FusedL2TopKParameters(numQueries: 1, numDataset: 6, dimension: dimension, k: k)
                         // 12 bytes is 3 rows a chunk: two chunks, with a NaN in each.
                         for guardrail in Guardrail.allCases {

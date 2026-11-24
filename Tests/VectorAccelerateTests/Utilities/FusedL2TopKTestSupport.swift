@@ -53,8 +53,9 @@ enum ShippedKernelContexts {
     /// `Metal4Context` whose shader compiler has that library set as its default, so every kernel class
     /// built on the context loads its functions from it. Skips when the host has no Metal device.
     ///
-    /// The installation is checked here (`getDefaultLibrary()` returns the installed object) and end to end
-    /// by `FusedL2TopKTestSupportTests.testEachContextServesItsOwnLibrary`.
+    /// The installation is checked here (`getDefaultLibrary()` returns the installed object). That the
+    /// kernel classes then load from it is argued in `FusedL2TopKTestSupportTests`, whose header lists the
+    /// three checks; no test asks a pipeline which library it came from.
     static func forEach(_ body: (Metal4Context, _ label: String) async throws -> Void) async throws {
         guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal unavailable") }
 

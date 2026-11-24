@@ -1476,18 +1476,24 @@ final class StreamingTopKKernelTests: XCTestCase {
         )
         XCTAssertEqual(overCap.k, 500)
 
-        do {
-            _ = try await kernel.initializeStreaming(config: overCap)
-            XCTFail("k 500 is above the cap of \(Metal4StreamingConfig.maxK) and must throw")
-        } catch let error as VectorError {
-            XCTAssertEqual(error.kind, .invalidData, "\(error)")
+        // 129 is the first k above the cap; 500 is the value the old test clamped.
+        for k in [Metal4StreamingConfig.maxK + 1, 500] {
+            let config = Metal4StreamingConfig(queryCount: 10, k: k, chunkSize: 1000, totalVectorCount: 10_000)
+            XCTAssertEqual(config.k, k)
+            do {
+                _ = try await kernel.initializeStreaming(config: config)
+                XCTFail("k \(k) is above the cap of \(Metal4StreamingConfig.maxK) and must throw")
+            } catch let error as VectorError {
+                XCTAssertEqual(error.kind, .invalidData, "k \(k): \(error)")
+            }
         }
 
         // The cap itself is kept too. That a valid k initialises is covered by `testStreamingStateInit`
-        // and `testFullStreamingPipeline`; it is not repeated here because `initializeStreaming` dispatches
-        // `streaming_topk_init`, which leaves a declared buffer unbound and so aborts under Metal API
-        // validation (found during the consumer port, reported separately). The refusal above happens
-        // before anything is dispatched, so this test runs under validation.
+        // and `testFullStreamingPipeline`, at a small k; it is not repeated here at 128 because
+        // `initializeStreaming` dispatches `streaming_topk_init`, which leaves a declared buffer unbound
+        // and so aborts under Metal API validation (found during the consumer port, reported separately).
+        // The refusals above happen before anything is dispatched, so this test runs under validation.
+        // Not covered until that is fixed: a guard that wrongly refused 128 itself.
         let atCap = Metal4StreamingConfig(
             queryCount: 10,
             k: Metal4StreamingConfig.maxK,

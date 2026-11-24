@@ -265,4 +265,12 @@ final class FusedL2TopKCapabilityTests: XCTestCase {
         XCTAssertEqual(IVFCoarseQuantizerKernel.maxFusedNprobe, FusedL2TopKParameters.fusedRouteMaxK)
         XCTAssertEqual(IVFCoarseQuantizerKernel.maxFusedNprobe, 8)
     }
+
+    /// The owner's decision: `maxDimension` keeps its value, 768, and is deprecated in favour of the named
+    /// fused-route limit. A client that still reads it must not see it move to 4,096.
+    @available(*, deprecated, message: "reads the deprecated FusedL2TopKParameters.maxDimension on purpose")
+    func testDeprecatedMaxDimensionStays768() {
+        XCTAssertEqual(FusedL2TopKParameters.maxDimension, 768)
+        XCTAssertEqual(FusedL2TopKParameters.maxDimension, FusedL2TopKParameters.fusedRouteMaxDimension)
+    }
 }

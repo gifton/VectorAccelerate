@@ -4,8 +4,16 @@
 //
 //  Checks of the shared fixtures in Utilities/FusedL2TopKTestSupport.swift. The route tests lean on two
 //  properties of them that would otherwise be assumed: that a kernel class built on a
-//  `ShippedKernelContexts` context really loads from that context's library, and that the integer fixture
-//  really is exact in Float32 while still containing the ties and duplicates the ordering tests need.
+//  `ShippedKernelContexts` context loads from that context's library, and that the integer fixture really
+//  is exact in Float32 while still containing the ties and duplicates the ordering tests need.
+//
+//  What the first property rests on, since no test can ask a pipeline which library it came from:
+//    - the context's default library is the installed one (`testEachContextServesItsOwnLibrary`);
+//    - a kernel class reads that library when it is constructed: a default library without the merge kernel
+//      fails `FusedL2TopKKernel.init` (`FusedL2TopKRoutePolicyTests.testInitThrowsWhenTheMergeKernelIsMissing`);
+//    - none of the kernel sources the per-library tests construct goes through the context's pipeline
+//      cache, which is keyed by function name alone and warmed from whichever library was the default at
+//      context creation (`testKernelClassesBuiltPerLibraryDoNotUseTheContextPipelineCache`).
 //
 
 import XCTest
@@ -29,6 +37,66 @@ final class FusedL2TopKTestSupportTests: XCTestCase {
 
         XCTAssertEqual(seen, expected)
         XCTAssertFalse(seen.isEmpty)
+    }
+
+    /// The kernel sources constructed, directly or through an index or a module, by the tests that use
+    /// `ShippedKernelContexts`. A file added to those tests belongs in this list.
+    private static let perLibraryKernelSources = [
+        "Kernels/Metal4/FusedL2TopKKernel.swift",
+        "Kernels/Metal4/TopKSelectionKernel.swift",
+        "Kernels/Metal4/WarpOptimizedSelectionKernel.swift",
+        "Kernels/Metal4/TopKMergeKernel.swift",
+        "Kernels/Metal4/BoruvkaMSTKernel.swift",
+        "Modules/HDBSCANDistanceModule.swift",
+        "Index/Kernels/IVF/IVFCoarseQuantizerKernel.swift",
+        "Index/Kernels/IVF/IVFListSearchKernel.swift",
+        "Index/Kernels/IVF/IVFSearchPipeline.swift",
+        "Index/Kernels/Clustering/KMeansAssignKernel.swift",
+        "Index/Kernels/Clustering/KMeansPipeline.swift",
+        "Index/Kernels/Clustering/KMeansUpdateKernel.swift",
+        "Index/Kernels/Clustering/KMeansPlusPlusKernel.swift",
+        "Index/Kernels/Clustering/KMeansConvergenceKernel.swift",
+        "Index/AcceleratedVectorIndex.swift",
+        "Index/Internal/IVFStructure.swift",
+    ]
+
+    /// A kernel that asked `Metal4Context.getPipeline` (or the shader compiler's `getPipelineState`) for
+    /// its pipeline would get it from a cache keyed by function name alone. That cache is warmed when the
+    /// context is created, from the library that was the default then, before `ShippedKernelContexts`
+    /// installs the library under test. Such a kernel would run the first library's code under every
+    /// label, and every per-library test of it would pass on one library three times. Several kernels in
+    /// the package do use that cache; none of the ones these tests construct may.
+    func testKernelClassesBuiltPerLibraryDoNotUseTheContextPipelineCache() throws {
+        let sources = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()   // Hardening
+            .deletingLastPathComponent()   // VectorAccelerateTests
+            .deletingLastPathComponent()   // Tests
+            .deletingLastPathComponent()   // repo root
+            .appendingPathComponent("Sources/VectorAccelerate")
+        guard FileManager.default.fileExists(atPath: sources.path) else {
+            throw XCTSkip("repo sources not present at \(sources.path) (running outside the repo)")
+        }
+
+        var loadsFromTheDefaultLibrary = 0
+        for relative in Self.perLibraryKernelSources {
+            let url = sources.appendingPathComponent(relative)
+            let code = String(LostStoreShapeGuardTests.mask(try String(contentsOf: url, encoding: .utf8)))
+            for forbidden in ["getPipeline(", "getPipelineState(", "pipelineCache"] {
+                XCTAssertFalse(code.contains(forbidden),
+                               "\(relative) uses \(forbidden), a cache that is not keyed by library")
+            }
+            if code.contains("makeFunction(") {
+                XCTAssertTrue(code.contains("shaderCompiler.getDefaultLibrary()"),
+                              "\(relative) makes functions from a library other than the context's default")
+                loadsFromTheDefaultLibrary += 1
+            }
+        }
+        XCTAssertGreaterThanOrEqual(loadsFromTheDefaultLibrary, 8, "the scan found too few kernels that load functions")
+
+        // The scan can see the thing it forbids: this kernel does use the cache.
+        let counterexample = String(LostStoreShapeGuardTests.mask(
+            try String(contentsOf: sources.appendingPathComponent("Kernels/Metal4/LearnedDistanceKernel.swift"), encoding: .utf8)))
+        XCTAssertTrue(counterexample.contains("getPipeline("), "the counterexample no longer uses the pipeline cache")
     }
 
     func testExactFixtureIsExactInFloat32AndHasTiesAndDuplicates() {

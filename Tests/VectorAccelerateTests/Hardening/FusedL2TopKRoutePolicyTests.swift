@@ -7,10 +7,11 @@
 //
 //    - a result names the kernel route that served it, and that route is the one the public route query
 //      predicts for the same shape and configuration;
-//    - a shape whose distance matrix cannot be sized is refused with an error, not a trap.
-//
-//    - the fused-only entry `encode(into:)` throws outside the fused route's limits, and always binds the
-//      distances buffer its shader declares;
+//    - with chunking off, a shape whose distance matrix overflows `Int` or exceeds the device's buffer
+//      limit is refused with an error, not a trap. (With chunking on, the other allocations of such a
+//      shape are not guarded yet; that is recorded for the next batch.)
+//    - the fused-only entry `encode(into:)` throws outside the fused route's limits before it encodes
+//      anything, and always binds the distances buffer its shader declares;
 //    - a library without the merge kernel fails at construction;
 //    - `Metal4FusedL2Config.threadgroupSize` is deprecated and not honoured.
 //
@@ -76,20 +77,24 @@ final class FusedL2TopKRoutePolicyTests: XCTestCase {
                 device: device)
             let queries = exact.queries, dataset = exact.dataset
 
+            // Each refusal is driven on a command buffer that is committed afterwards (`RefusedEncode`), so
+            // the poison in the outputs would be overwritten if the kernel had encoded its dispatch before
+            // throwing: the fused shader publishes sentinels for a shape past its limits.
+
             // k = 9 at 64 dimensions: one past the fused route's k.
             let refusedSlots = 5 * 9
             let refusedIndices = try KNNBuffers.filled(UInt32(0xDEAD_BEEF), count: refusedSlots, device: device)
             let refusedDistances = try KNNBuffers.filled(Float(12345), count: refusedSlots, device: device)
             let refused = try exact.parameters(k: 9)
-            do {
-                try await context.executeAndWait { _, encoder in
-                    try kernel.encode(
-                        into: encoder, queries: queries, dataset: dataset,
-                        outputIndices: refusedIndices, outputDistances: refusedDistances, parameters: refused)
-                }
-                XCTFail("\(library): encode must throw for k 9")
-            } catch let IndexError.invalidInput(message) {
+            let refusal = try RefusedEncode.commit(on: context) { encoder in
+                try kernel.encode(
+                    into: encoder, queries: queries, dataset: dataset,
+                    outputIndices: refusedIndices, outputDistances: refusedDistances, parameters: refused)
+            }
+            if let error = refusal as? IndexError, case let .invalidInput(message) = error {
                 XCTAssertTrue(message.contains("k 9"), "\(library): \(message)")
+            } else {
+                XCTFail("\(library): encode must throw IndexError.invalidInput for k 9, got \(String(describing: refusal))")
             }
             XCTAssertEqual(KNNBuffers.read(refusedIndices, as: UInt32.self, count: refusedSlots),
                            [UInt32](repeating: 0xDEAD_BEEF, count: refusedSlots), "\(library): nothing may be written")
@@ -105,18 +110,20 @@ final class FusedL2TopKRoutePolicyTests: XCTestCase {
             let wideIndices = try KNNBuffers.filled(UInt32(0xDEAD_BEEF), count: 5 * 8, device: device)
             let wideDistances = try KNNBuffers.filled(Float(12345), count: 5 * 8, device: device)
             let wideParameters = try wide.parameters(k: 8)
-            do {
-                try await context.executeAndWait { _, encoder in
-                    try kernel.encode(
-                        into: encoder, queries: wideQueries, dataset: wideDataset,
-                        outputIndices: wideIndices, outputDistances: wideDistances, parameters: wideParameters)
-                }
-                XCTFail("\(library): encode must throw for dimension 769")
-            } catch let IndexError.invalidInput(message) {
+            let wideRefusal = try RefusedEncode.commit(on: context) { encoder in
+                try kernel.encode(
+                    into: encoder, queries: wideQueries, dataset: wideDataset,
+                    outputIndices: wideIndices, outputDistances: wideDistances, parameters: wideParameters)
+            }
+            if let error = wideRefusal as? IndexError, case let .invalidInput(message) = error {
                 XCTAssertTrue(message.contains("dimension 769"), "\(library): \(message)")
+            } else {
+                XCTFail("\(library): encode must throw IndexError.invalidInput for dimension 769, got \(String(describing: wideRefusal))")
             }
             XCTAssertEqual(KNNBuffers.read(wideIndices, as: UInt32.self, count: 5 * 8),
                            [UInt32](repeating: 0xDEAD_BEEF, count: 5 * 8), "\(library): nothing may be written")
+            XCTAssertEqual(KNNBuffers.read(wideDistances, as: Float.self, count: 5 * 8),
+                           [Float](repeating: 12345, count: 5 * 8), "\(library): nothing may be written")
 
             // Control: k = 8 is served, into the caller's buffers and no further.
             let slots = 5 * 8
@@ -253,14 +260,23 @@ final class FusedL2TopKRoutePolicyTests: XCTestCase {
 
     /// A library holding an empty kernel for every function `FusedL2TopKKernel` loads, with or without the
     /// top-k merge kernel. Nothing is dispatched through it; it only has to construct pipelines.
+    ///
+    /// It also holds a kernel for every key `Metal4Context.init` warms. That warm-up runs detached and
+    /// resolves each key against whatever library is the default when it gets there, and a key that
+    /// resolves to nothing is an `assertionFailure` in debug builds. A stub without those names, installed
+    /// while the warm-up was still running, would crash the test process depending on timing. The merge
+    /// kernel is not one of the warmed keys (asserted below), so leaving it out stays safe.
     private func stubLibrary(includingMerge: Bool, device: any MTLDevice) throws -> any MTLLibrary {
-        var names = [
+        let warmed = Set(PipelineCacheKey.commonKeys.map(\.functionName))
+        XCTAssertFalse(warmed.contains("merge_topk_sorted_kernel"),
+                       "the merge kernel is now warmed at context creation; this stub needs another way to leave it out")
+        var names = warmed.union([
             "fused_l2_topk", "l2_distance_kernel", "topk_select_batch_kernel",
             "warp_select_small_k_ascending", "warp_select_small_k_descending",
             "batch_select_k_nearest_ascending", "batch_select_k_nearest_descending",
-        ]
-        if includingMerge { names.append("merge_topk_sorted_kernel") }
-        let kernels = names.map { name in
+        ])
+        if includingMerge { names.insert("merge_topk_sorted_kernel") }
+        let kernels = names.sorted().map { name in
             "kernel void \(name)(device float* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { out[tid] = 0.0f; }"
         }
         let source = "#include <metal_stdlib>\nusing namespace metal;\n" + kernels.joined(separator: "\n")
@@ -391,6 +407,42 @@ final class FusedL2TopKRoutePolicyTests: XCTestCase {
                     queries: placeholder, dataset: placeholder, parameters: parameters,
                     config: Metal4FusedL2Config(enableChunkedFallback: false))
                 XCTFail("k \(k): a distance matrix of 2^66 bytes cannot be served")
+            } catch let error as VectorError {
+                XCTAssertEqual(error.kind, .allocationFailed, "k \(k): \(error)")
+            }
+        }
+    }
+
+    /// The other half of the same guard: a distance matrix whose byte count fits in `Int` but not in any
+    /// buffer of this device. One row more than the largest matrix the device can hold, with 65,536
+    /// queries. Nothing that large is allocated: the call has to fail before it allocates.
+    ///
+    /// Where this test bites. With the guard removed the kernel asks Metal for the over-length buffer.
+    /// Without Metal API validation Metal returns nil and the kernel throws this same error, so the test
+    /// passes either way. Under `MTL_DEBUG_LAYER=1` Metal aborts the process instead ("newBufferWith*:length
+    /// … must not exceed …"), and the test fails by killing its run. Both were observed with the guard
+    /// taken out; the class is in the validation legs for this reason.
+    func testUnchunkedRouteThrowsWhenTheDistanceMatrixExceedsTheDeviceBufferLimit() async throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal unavailable") }
+        let context = try await Metal4Context()
+        let kernel = try await FusedL2TopKKernel(context: context)
+        let device = context.device.rawDevice
+        let placeholder = try KNNBuffers.filled(Float(0), count: 1, device: device)
+
+        let queryCount = 65_536
+        let rowBytes = queryCount * MemoryLayout<Float>.size
+        let largestRows = device.maxBufferLength / rowBytes
+        try XCTSkipIf(largestRows + 1 > Int(UInt32.max), "this device's buffer limit is beyond a 32-bit row count")
+
+        for k in [9, 33] {
+            let parameters = try FusedL2TopKParameters(
+                numQueries: queryCount, numDataset: largestRows + 1, dimension: 1, k: k)
+            XCTAssertGreaterThan(queryCount * (largestRows + 1) * MemoryLayout<Float>.size, device.maxBufferLength)
+            do {
+                _ = try await kernel.execute(
+                    queries: placeholder, dataset: placeholder, parameters: parameters,
+                    config: Metal4FusedL2Config(enableChunkedFallback: false))
+                XCTFail("k \(k): a distance matrix above the device's buffer limit cannot be served")
             } catch let error as VectorError {
                 XCTAssertEqual(error.kind, .allocationFailed, "k \(k): \(error)")
             }
