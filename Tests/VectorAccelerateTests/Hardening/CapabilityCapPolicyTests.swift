@@ -271,9 +271,11 @@ final class CapabilityCapPolicyTests: XCTestCase {
 
     /// `batch_select_k_nearest_ascending` and `_descending` had `if (k_param == 0 || k_param > MAX_K_PRIVATE)
     /// return;`, so a `k` above 128 left the output holding whatever bytes were there. `topk_select_batch_kernel`
-    /// and `fused_l2_topk` already publish sentinels in that case; this pair was the remainder of the kind
-    /// (consumer port, work order item 3.1). `WarpOptimizedSelectionKernel.execute` throws host-side, so the
-    /// kernels are driven directly, which is what the raw `encodeBatch` entry allows.
+    /// and `fused_l2_topk` already publish sentinels in that case, and this pair now does too (consumer
+    /// port, work order item 3.1). Three kernels still return at a cap without writing; the host cannot
+    /// reach them, and `CapabilitySourceScanTests.testNoShaderReturnsAtACapWithoutWriting` lists them and
+    /// fails on a fourth. `WarpOptimizedSelectionKernel.execute` throws host-side, so the kernels are
+    /// driven directly, which is what the raw `encodeBatch` entry allows.
     ///
     /// The grid is over-dispatched on purpose (4 × 2 threadgroups for 3 queries × 1 batch) and each output
     /// carries two canary slots past its end.

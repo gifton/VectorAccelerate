@@ -27,6 +27,20 @@
 //    `encodeWarp` by name: then no route of this kernel can reach `batch_select_k_nearest_*`, whatever k
 //    it is handed. The check is that its source says so.
 //
+//  Rule 3 — a shader that refuses a size writes that into its output.
+//    A kernel that compares a size with a cap and returns straight away leaves its output holding whatever
+//    bytes were there, which the host reads back as a result. AUDIT-3 VA3-011 made `topk_select_batch_kernel`
+//    and `fused_l2_topk` publish sentinels instead, and the consumer port did the same for the
+//    `batch_select_k_nearest_*` pair. That made it a kind, so this closes it for the form a scan can judge:
+//    over `Sources/**/*.metal`, an `if` whose condition has `>` or `>=` against an identifier containing
+//    `MAX` (`MAX_K_PRIVATE`, `IVF_MAX_TGS`, ...; not `FLT_MAX` and the like) and whose whole body is
+//    `return;`. Three such sites remain. The host cannot reach any of them, each is listed below with why,
+//    and the list can only shrink.
+//
+//    What the scan cannot see: a block that writes something and then returns, which may or may not have
+//    written every slot; a cap held under a name without `MAX`; a comparison written the other way round
+//    (`MAX_K < k`).
+//
 
 import XCTest
 
@@ -171,6 +185,93 @@ final class CapabilitySourceScanTests: XCTestCase {
                        "the auto-routing encode can dispatch batch_select_k_nearest_* for k above 32")
         XCTAssertFalse(code.contains("encodeBatch("),
                        "FusedL2TopKKernel must not dispatch batch_select_k_nearest_*")
+    }
+
+    // MARK: - Rule 3
+
+    private static let capReturn = try! NSRegularExpression(
+        pattern: #"\bif\s*\(([^{};]*)\)\s*(?:\{\s*)?return\s*;"#)
+    private static let capComparison = try! NSRegularExpression(
+        pattern: #">=?\s*([A-Za-z0-9_]*MAX[A-Za-z0-9_]*)"#)
+    /// Limits of the number types, not capability caps.
+    private static let numericLimits: Set<String> = ["FLT_MAX", "INT_MAX", "UINT_MAX", "LONG_MAX", "ULONG_MAX"]
+
+    /// One line per `if (… > …MAX…) return;` in shader `source`: `file: if (condition) return`.
+    static func capReturnHits(file: String, source: String) -> [String] {
+        let text = String(LostStoreShapeGuardTests.mask(source))
+        let whole = NSRange(text.startIndex..., in: text)
+        return capReturn.matches(in: text, range: whole).compactMap { match in
+            let condition = String(text[Range(match.range(at: 1), in: text)!])
+            let comparesWithCap = capComparison.matches(in: condition, range: NSRange(condition.startIndex..., in: condition))
+                .contains { !numericLimits.contains(String(condition[Range($0.range(at: 1), in: condition)!])) }
+            guard comparesWithCap else { return nil }
+            let normalised = condition.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            return "\(file): if (\(normalised)) return"
+        }
+    }
+
+    /// The sites that still return without writing, each with the reason the host cannot reach it.
+    /// Shrink-only: an entry the scan no longer finds fails the test.
+    private static let allowedCapReturns: [String: String] = [
+        "AdvancedTopK.metal: if (K == 0 || K > MAX_K_PRIVATE || CHUNK_SIZE == 0) return":
+            "streaming_topk_process_chunk, of the deprecated StreamingTopKKernel. Its state can only come from initializeStreaming, which throws for k above the cap before any dispatch.",
+        "AdvancedTopK.metal: if (K == 0 || K > MAX_K_PRIVATE) return":
+            "streaming_topk_finalize, same kernel and same host guard.",
+        "IVFListSearch.metal: if (tgs > IVF_MAX_TGS) return":
+            "ivf_list_search. IVFListSearchKernel.encode dispatches 256 threads per threadgroup, which is IVF_MAX_TGS, and takes no width from its caller.",
+    ]
+
+    func testNoShaderReturnsAtACapWithoutWriting() throws {
+        let dir = Self.repoRoot.appendingPathComponent("Sources/VectorAccelerate/Metal/Shaders")
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else {
+            throw XCTSkip("repo sources not present at \(dir.path) (running outside the repo)")
+        }
+        let shaders = names.filter { $0.hasSuffix(".metal") }.sorted()
+        XCTAssertGreaterThan(shaders.count, 20, "the scan found too few shader files to mean anything")
+
+        var hits: [String] = []
+        for name in shaders {
+            hits += Self.capReturnHits(
+                file: name, source: try String(contentsOf: dir.appendingPathComponent(name), encoding: .utf8))
+        }
+        let unreviewed = Array(Set(hits.filter { Self.allowedCapReturns[$0] == nil })).sorted()
+        XCTAssertEqual(unreviewed, [], """
+            a shader returns at a capability cap without writing. Publish sentinels for the refused size, as \
+            topk_select_batch_kernel does, so the host cannot read stale bytes as a result:
+            \(unreviewed.joined(separator: "\n"))
+            """)
+
+        let stale = Self.allowedCapReturns.keys.filter { !hits.contains($0) }.sorted()
+        XCTAssertEqual(stale, [], "allow-list entries the scan no longer finds; remove them")
+    }
+
+    func testCapReturnScannerFixtures() {
+        let flagged = [
+            "if (k_param == 0 || k_param > MAX_K_PRIVATE) return;",
+            "if (K > MAX_K) { return; }",
+            "if (K >= K4_MAX_K) {\n    // nothing to do\n    return;\n}",
+            "if (tgs > IVF_MAX_TGS) return;",
+            "if (q >= Q || (D > MAX_D)) return;",
+        ]
+        for source in flagged {
+            XCTAssertEqual(Self.capReturnHits(file: "f.metal", source: source).count, 1, source)
+        }
+
+        let accepted = [
+            "if (q_idx >= config.Q) return;",                                  // a bounds test of the grid, not a cap
+            "if (maxVal > FLT_MAX) return;",                                   // a limit of the number type
+            "if (K > MAX_K) {\n    out[tid] = SENTINEL_INDEX;\n    return;\n}", // writes before it returns
+            "if (K > MAX_K) { fill(out); return; }",                           // writes before it returns
+            "// if (K > MAX_K) return;",                                       // comment
+            "if (MAX_K > 4) return;",                                          // the cap is not what is refused
+        ]
+        for source in accepted {
+            XCTAssertEqual(Self.capReturnHits(file: "f.metal", source: source), [], source)
+        }
+
+        XCTAssertEqual(
+            Self.capReturnHits(file: "f.metal", source: "if (K   ==  0 ||\n    K > MAX_K_PRIVATE) return;"),
+            ["f.metal: if (K == 0 || K > MAX_K_PRIVATE) return"])
     }
 
     // MARK: - Scanner fixtures
