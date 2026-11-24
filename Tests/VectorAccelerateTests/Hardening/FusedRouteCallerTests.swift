@@ -328,6 +328,50 @@ final class FusedRouteCallerTests: XCTestCase {
         }
     }
 
+    // MARK: - K-means assignment, as IVF training uses it
+
+    /// An IVF index is trained with k-means, and k-means assigns with the tiled kernel
+    /// (`kmeans_assign_points`), not with `FusedL2TopKKernel`. The old guard never stood in front of it,
+    /// but a search above 768 dimensions is only as good as the training behind it, and the index-level
+    /// IVF tests cannot see the centroids because they probe every list.
+    ///
+    /// The tiled kernel copies a tile of centroids into threadgroup memory whose length the host sets to
+    /// `tileCapacity × dimension × 4` bytes. Metal requires a multiple of 16 there. A tile is 32 centroids
+    /// when they fit in the device's threadgroup memory, and fewer when they do not: on a device with
+    /// 32,768 bytes, from 257 dimensions up. At a dimension that is not a multiple of 4 the product then
+    /// need not be a multiple of 16: 24,588 bytes at 2,049 dimensions. Without Metal API validation
+    /// nothing notices. With it the process aborts ("length(24588) must be a multiple of 16 bytes"), so an
+    /// IVF index could not be trained at such a dimension in a validated debug run. Found when the
+    /// index-level IVF tests above 768 dimensions first ran under the validation legs; it is as old below
+    /// 768 dimensions as above.
+    ///
+    /// Where this test bites: the abort only under `MTL_DEBUG_LAYER=1`; the exact assignments and distances
+    /// in every leg. Twenty centroids are several tiles at each of these dimensions (seven tiles of three at
+    /// 2,049, the last one partial), and centroids 0 and 15 are the same row, so a tie has to go to the
+    /// smaller index.
+    func testKMeansTiledAssignmentAtDimensionsThatAreNotMultiplesOfFour() async throws {
+        try await ShippedKernelContexts.forEach { context, library in
+            let kernel = try await KMeansAssignKernel(context: context)
+            let device = context.device.rawDevice
+            for dimension in [257, 513, 769, 770, 1023, 2049, 4095] {
+                let fixture = KNNFixture.exactIntegers(
+                    queryCount: 7, datasetCount: 20, dimension: dimension, selfJoin: false, seed: 89)
+                let rows = KNNReference.exactSortedRows(fixture)
+                XCTAssertTrue(rows.contains { $0[0].distance == $0[1].distance }, "no vector has a tie for its nearest centroid")
+
+                let result = try await kernel.assign(
+                    vectors: try KNNBuffers.make(fixture.queries, device: device),
+                    centroids: try KNNBuffers.make(fixture.dataset, device: device),
+                    numVectors: 7, numCentroids: 20, dimension: dimension)
+
+                let label = "\(library), dimension \(dimension)"
+                XCTAssertEqual(KNNBuffers.read(result.assignments, as: UInt32.self, count: 7), rows.map { $0[0].index }, label)
+                XCTAssertEqual(KNNBuffers.read(result.distances, as: Float.self, count: 7).map(\.bitPattern),
+                               rows.map { $0[0].distance.bitPattern }, label)
+            }
+        }
+    }
+
     // MARK: - HDBSCAN core distances
     //
     // The core distance of a point is the distance to its k-th nearest *other* point, so `minSamples` can be
