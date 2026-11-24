@@ -102,6 +102,16 @@ public final class IVFSearchPipeline: @unchecked Sendable {
 
     /// Prepare GPU buffers for index structure.
     ///
+    /// - Warning: Known defect, found during the consumer port and not fixed yet. The four buffers of the
+    ///   returned structure are taken from the context's buffer pool, and their pool leases end when this
+    ///   function returns. The pool hands the same storage out again at its next acquisition, and `search`
+    ///   acquires its query and output buffers first thing. A search over a structure prepared here can
+    ///   therefore read list offsets and vector indices from storage it is overwriting, and return rows
+    ///   that are not in the index, with no error. Observed with 12 lists and 66 vectors: indices came back
+    ///   as 1065353216, the bit pattern of 1.0. Until it is fixed, build the structure on buffers you own,
+    ///   as `IVFStructure.prepareGPUStructure` does for `AcceleratedVectorIndex`, whose searches are not
+    ///   affected by this.
+    ///
     /// - Parameters:
     ///   - centroids: Centroid vectors [numCentroids × dimension]
     ///   - lists: Inverted lists - array of vector arrays per centroid

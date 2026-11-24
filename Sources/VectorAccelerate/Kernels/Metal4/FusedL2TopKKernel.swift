@@ -26,6 +26,9 @@ import VectorCore
 /// `FusedL2TopKKernel.route(for:config:)` says which route a shape will take, and
 /// `Metal4FusedL2TopKResult.route` says which one did. The two are held equal by
 /// `FusedL2TopKRoutePolicyTests.testResultReportsTheRouteThatServed`.
+///
+/// A later kernel route would be a new case here. That breaks a client `switch` that lists every case
+/// and has no `default`, so write one.
 public enum FusedL2TopKRoute: String, Sendable, CaseIterable {
     /// `fused_l2_topk`: distances and selection in one pass, with no distance matrix.
     case fused
@@ -62,7 +65,9 @@ public struct FusedL2TopKParameters: Sendable {
     /// Number of top elements to select (K)
     public let k: UInt32
 
-    /// Maximum K supported by the kernel, on every kernel route
+    /// Largest `k` the kernel serves. Not every kernel route reaches it: the fused route stops at
+    /// `fusedRouteMaxK` and warp selection at 32, and `FusedL2TopKKernel.route(for:config:)` picks a route
+    /// that serves the `k` asked for.
     public static let maxK: Int = 128
 
     /// The fused route's dimension limit, under the name it had when it was the whole kernel's.
@@ -556,8 +561,12 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
     ///
     /// The fused kernel and the two-pass distance kernel sum the squared differences in different orders,
     /// so the same pair can get two Float32 distances that differ in their last bits depending on the
-    /// route. Each is within `(dimension + 2) × 2^-24`, relative, of the true value
-    /// (`FusedL2TopKRouteMatrixTests.testRandomInputsMatchADoubleReferenceWithinTheSummationBound`).
+    /// route. Each is within `(dimension + 2) × 2^-24`, relative, of the true value as long as nothing
+    /// overflows or underflows on the way
+    /// (`FusedL2TopKRouteMatrixTests.testRandomInputsMatchADoubleReferenceWithinTheSummationBound`, with
+    /// coordinates drawn from −1...1). That condition matters: two rows that differ by 1e-20 in one
+    /// coordinate are at a true squared distance of 1e-40, which Float32 arithmetic on the GPU flushes
+    /// to 0.
     ///
     /// - Parameters:
     ///   - queries: Query vectors buffer
@@ -856,9 +865,16 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
 
         // The full distance matrix is the one allocation here that grows with numQueries × numDataset.
         // Refuse a size that overflows Int, or that no buffer on this device can hold, before allocating
-        // or encoding anything: the multiplication used to trap, and an over-length request is a Metal API
-        // validation failure rather than a nil buffer
+        // or encoding anything. The multiplication used to trap
         // (FusedL2TopKRoutePolicyTests.testUnchunkedRouteThrowsWhenTheDistanceMatrixSizeOverflows).
+        // An over-length request is two different things. Without Metal API validation it returns nil,
+        // which the allocation below already turned into this same error. With validation on it aborts
+        // the process ("newBufferWith*:length … must not exceed …"), and it is the device-limit half of
+        // this guard that prevents that
+        // (FusedL2TopKRoutePolicyTests.testUnchunkedRouteThrowsWhenTheDistanceMatrixExceedsTheDeviceBufferLimit,
+        // which for that reason can only fail under MTL_DEBUG_LAYER=1).
+        // The other allocations in this file are not guarded this way yet: a shape or a guardrail large
+        // enough to ask for an over-length result or chunk buffer still aborts under validation.
         guard let distancesSize = Self.distanceMatrixBytes(numQueries: numQueries, numDataset: numDataset),
               distancesSize <= device.maxBufferLength else {
             throw VectorError.bufferAllocationFailed(

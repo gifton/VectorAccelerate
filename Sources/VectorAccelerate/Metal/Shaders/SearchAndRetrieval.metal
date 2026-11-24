@@ -311,7 +311,8 @@ kernel void parallel_reduce_kernel(
 
 // Merges two sorted (best-to-worst) top-k lists into a single top-k list.
 //
-// This is used by the chunked K>8 fallback path to avoid CPU merges:
+// This is used by FusedL2TopKKernel's chunked routes (every shape its fused kernel does not serve:
+// K > 8 or more than 768 dimensions, when the distance matrix is over the guardrail) to avoid CPU merges:
 // - running_* holds the best-so-far [Q × K]
 // - chunk_* holds the best for the current chunk [Q × chunkK]
 //

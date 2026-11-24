@@ -200,9 +200,13 @@ public final class KMeansAssignKernel: @unchecked Sendable, Metal4Kernel {
 
     // MARK: - Fallback FusedL2TopK Assignment
 
-    /// Assignment through `FusedL2TopKKernel` with `k` = 1, taken only when the library has no
-    /// `kmeans_assign_points`. Every shipped library has it (`ShaderLibraryCompletenessTests`), so `assign`
-    /// does not reach this in practice.
+    /// Assignment through `FusedL2TopKKernel` with `k` = 1, taken when the tiled kernel
+    /// `kmeans_assign_points` could not be loaded: the library does not have it, or building its pipeline
+    /// failed, which `init` logs at debug level and carries on from. Every shipped library has the kernel
+    /// (`ShaderLibraryCompletenessTests`), so `assign` does not normally reach this.
+    ///
+    /// Above 768 dimensions this path used to throw, which made a failed load visible there. It now serves
+    /// every dimension the kernel does, so a failed load above 768 is as quiet as it always was below.
     ///
     /// Internal rather than private so `FusedRouteCallerTests.testKMeansFusedFallbackAt769Dimensions` can
     /// drive it: it is a caller of `FusedL2TopKKernel` and has to stay correct at every dimension that

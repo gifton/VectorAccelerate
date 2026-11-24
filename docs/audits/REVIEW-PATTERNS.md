@@ -349,3 +349,77 @@ discover a new masking pattern append it here (name / mechanism / tell / inciden
   preserve the retained candidate pool, and keep large-K sorting when all-head reductions
   regress it. An exact-budget fit is valid but has no instrumentation headroom; test the
   actual compiled budget and keep the future-toolchain limitation explicit.
+
+
+## 27. A test that pins a gate's refusal outlives the gate
+- **Mechanism:** some test asserts that a gated shape is *refused*. When the gate moves,
+  that test is in neither the diff nor the scoped `--filter` used to verify the change, so
+  the scoped runs are green while the full suite is red. A substring check on the error
+  text (`contains("dimension N")`, `contains("768")`) can even turn green again against a
+  different refusal that happens to mention the same numbers.
+- **Incident:** consumer port, work order item 3.1. The 768-dimension guard of
+  `FusedL2TopKParameters` moved to the fused route. The work order listed two tests that
+  asserted the old throw; `IVFValidationTests.testCommonEmbeddingDimensions` was a third,
+  described in AUDIT-3 and in HARDENING-HANDOFF. The 84-test batch filter passed on every
+  leg, including both validation layers, while all four full legs failed.
+- **Review extension:** before lifting a gate, search Tests and `docs/audits/` for the
+  limit's value and for the refusal's wording, not only for the names the brief gives. Run
+  the full suite on the commit that lifts the gate, not a filter. When a refusal test is
+  rewritten, assert the refusal at the limit's new position as well, and prefer matching
+  the error by its source over matching numbers in its text.
+
+## 28. A refusal asserted through a harness that discards the work
+- **Mechanism:** "nothing was written" is asserted on poisoned outputs after an `encode`
+  threw inside `Metal4Context.executeAndWait`. That function ends the encoder and never
+  commits a command buffer whose closure threw, so the outputs stay poisoned even when the
+  kernel had already encoded its dispatch. The assertion cannot fail, and a claim such as
+  "throws before the encoder is touched" has no test.
+- **Incident:** consumer port audit. With `FusedL2TopKKernel.encode` changed to refuse
+  only after `dispatchThreadgroups`, `testEncodeThrowsWhenTheFusedRouteCannotServe` still
+  passed. Driven through `RefusedEncode.commit` (a command buffer committed whether or not
+  the closure threw) the same change overwrites the poison and the test fails.
+- **Review extension:** for any poison or canary assertion that follows a `catch`, find
+  out whether the command buffer was committed. A caller that catches the error on its own
+  command buffer and commits it is the case the claim protects.
+
+## 29. A fixture that gives the same answer on both sides of the boundary
+- **Mechanism:** the expected output is identical for the two parameter values the test
+  is meant to tell apart, so it passes whichever one the code implements. With pooled,
+  unpoisoned output buffers the second case can also pass on the first case's bytes.
+- **Incident:** consumer port audit. `IVFExactFixture` gave the same expected rows for
+  `nprobe` 8 and 9 in every case the IVF tests used: each query's nearest vectors sat in
+  the lists of its nearest one to four centroids. A coarse stage whose ninth slot was
+  wrong, or never written, passed. Vectors planted in the lists of one query's 5th to 9th
+  nearest centroids make the answer depend on each of those slots.
+- **Review extension:** compute the reference on both sides of the boundary and assert in
+  a test of the fixture that they differ. Consecutive cases on one context must not share
+  expected bytes.
+
+## 30. An aggregate oracle decided by another stage
+- **Mechanism:** the asserted aggregate is fixed by an upstream stage's output, and the
+  stage under test moves it by less than the tolerance. The test reads as coverage of the
+  later stage and is not.
+- **Incident:** consumer port audit. For uniform points in 1,024 dimensions every
+  mutual-reachability weight is one of the two core distances, so the spanning-tree total
+  follows from the core distances. With the tree kernel's own distance replaced by zero,
+  `testHDBSCANModuleAt1024Dimensions` passed at `minSamples` 16 and failed at 5 by a
+  quarter of its tolerance; with the kernel dropping its last four coordinates it passed
+  both. Grouped points, where the edges joining groups weigh a real distance, and a check
+  of every edge against its endpoints' mutual reachability fail under both changes.
+- **Review extension:** replace the stage under test by a constant and see whether the
+  assertion still holds. Prefer per-element checks to totals, and data on which the
+  stage's own term decides the result.
+
+## 31. A guard that only the validation layer can see
+- **Mechanism:** without Metal API validation the unguarded code reaches the same
+  observable outcome as the guarded code (Metal returns nil and the host throws the same
+  error; or an unbound declared buffer is simply not written). Only under
+  `MTL_DEBUG_LAYER=1` does the unguarded path abort. A test of such a guard passes with
+  or without it in the default gate.
+- **Incident:** consumer port. The fused route's nil-distances binding (work order item
+  3.2) and the device-limit half of the unchunked distance-matrix guard: with the guard
+  removed, its test passed in the default configuration and aborted under validation with
+  "newBufferWith*:length … must not exceed …".
+- **Review extension:** state in the test where it bites, keep its class in the
+  validation legs, and do not count a default-gate pass as evidence for the guard. The
+  class closes when the default gate itself runs these dispatches under validation.

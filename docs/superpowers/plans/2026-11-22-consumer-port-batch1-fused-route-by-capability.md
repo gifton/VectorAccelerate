@@ -838,3 +838,31 @@ It carries: the branch and pushed commit; the acceptance map with each test's re
 6. Runtime compilation needs the native build system on this toolchain.
 
 - [ ] **Step 4: Stop.** Batches 2 to 4 start when the owner says.
+
+---
+
+## After the audit (23 November 2026)
+
+This section records what changed after Task 11's gate and Task 12's review. The text above is left as it was approved.
+
+**The first whole-suite gate failed.** `IVFValidationTests.testCommonEmbeddingDimensions` asserted that an IVF search at 1,024 or 1,536 dimensions was refused with an error naming 768. It was a third test pinning the old guard; "Shielded 10" above counts two. The batch filter did not contain it, so the filter passed on every leg while all four full legs failed. `docs/audits/AUDIT-3-shaders.md` and `docs/audits/HARDENING-HANDOFF.md` both described that refusal. The test now holds 1,024 to 4,096 dimensions to the exact results, and the two audit records carry a note that they are superseded.
+
+**Corrections to the acceptance map.**
+
+| Point | Was | Is |
+|---|---|---|
+| Decided: `maxDimension` stays 768, deprecated | `testNamedLimits`, which never read it | `FusedL2TopKCapabilityTests.testDeprecatedMaxDimensionStays768` |
+| Decided: `encode(into:)` throws, before it encodes | `testEncodeThrowsWhenTheFusedRouteCannotServe` through `executeAndWait`, which could not fail on the "before" | the same test through `RefusedEncode.commit` |
+| Shielded 6: the IVF pipeline's own gate | a fixture whose answer was the same for `nprobe` 8 and 9 | the planted `IVFExactFixture`, `FusedRouteCallerTests.testIVFFixtureAnswerDependsOnTheNinthCoarseSlot`, and `…testIVFListSearchOnBothSidesOfItsQueryCacheLimit` |
+| Shielded 8: HDBSCAN | tree weight on uniform points, which the tree kernel barely moves | adds `…testHDBSCANTreeEdgesAreMutualReachabilityAbove768Dimensions` and `…testCoreDistancesServeMinSamplesOf127AndThrowAbove` |
+| Shielded 9: flat index | a filtered search that never doubled | the filter forces requests of 10, 20, 40 and 80 |
+| Shielded 10 | two tests | three: also `IVFValidationTests.testCommonEmbeddingDimensions`, with `…testIndexIVFSearchAbove768DimensionsOnEveryShippedLibrary` and `FusedRouteCallerTests.testIndexesRefuseDimensionsAboveTheKernelLimit` |
+| Not in the map | `chunkedFindNearestNeighbors` and the VectorCore overload of `findNearestNeighbors`, both shielded by the guard and untested | `FusedL2TopKRoutePolicyTests.testChunkedEntryFollowsTheRouterAndMatchesTheReference`; `…testVectorCoreOverloadAt769Dimensions` |
+
+**The validation filter grew.** `$BATCH1` is now the filter above followed by
+
+```text
+|IVFValidationTests/testCommonEmbeddingDimensions|IVFValidationTests/testIndexIVFSearchAbove768DimensionsOnEveryShippedLibrary
+```
+
+**Not taken in this batch, and reported:** a guard in the default gate for the fused indices-only binding (the class closure of item 3.2); the pooled buffers that outlive their leases in `IVFSearchPipeline.prepareIndexStructure` and `IVFSearchResult` (now warned about in both doc comments); device-limit checks on the allocations of the chunked routes.

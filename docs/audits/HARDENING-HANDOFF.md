@@ -301,7 +301,10 @@ unchanged existing test; it remains separate investigation work. Six placeholder
 training and refreshed exact recall after later inserts on a controlled separated fixture,
 serialized nearest-centroid assignments/ties, common dimensions and both initializers'
 metric contract. Exact results are checked through 768 dimensions; 1024/1536 reject under
-the existing fused coarse-path cap. Euclidean remains the only supported metric. No
+the existing fused coarse-path cap. (Superseded 23 November 2026: that cap now belongs to the
+fused kernel route alone, IVF search is served up to 4,096 dimensions, and the common-dimension
+test checks exact results there. See the note under "Common dimensions" in AUDIT-3.)
+Euclidean remains the only supported metric. No
 production/API/shader changes. Four fault injections were detected and restored; review
 approved. All nine revived tests pass API-only validation 9/0 in debug/release; full gates
 1764/0/2 each (1762 passed), all exit 0, hashes matched. Only the two throughput placeholders
@@ -547,6 +550,7 @@ Slice 33 implements four more: recall through automatic training and later inser
 nearest-centroid assignments with exact ties, common dimensions, and the Euclidean-only
 metric contract through both initializers. Dimensions through 768 check exact results;
 1024/1536 check the retained fused coarse-path rejection, without adding dimension support.
+(Superseded 23 November 2026: the rejection is gone and those dimensions check exact results.)
 Only two placeholders remain: nprobe throughput scaling and throughput stability. They
 are unimplemented performance tests, not environment gates. Their old strict linear-scaling
 and low-variance assumptions need a controlled benchmark design.

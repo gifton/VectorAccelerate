@@ -246,6 +246,14 @@ public struct IVFMergeShaderArgs: Sendable {
 // MARK: - IVF Search Result
 
 /// Result from IVF search operation.
+///
+/// - Warning: Known defect, found by reading during the consumer port and not fixed yet; it has not been
+///   reproduced. `indices` and `distances` are buffers from the context's buffer pool whose leases ended
+///   when `IVFSearchPipeline.search` returned. Read them before anything else acquires a buffer from the
+///   same `Metal4Context`: another task using that context can be handed the same storage and overwrite
+///   it, and the rows read afterwards are then wrong with no error. `AcceleratedVectorIndex` reads them
+///   straight after the search returns, so it is exposed only when its context is shared with concurrent
+///   work.
 public struct IVFSearchResult: Sendable {
     /// Indices of nearest neighbors [numQueries × k]
     public let indices: any MTLBuffer

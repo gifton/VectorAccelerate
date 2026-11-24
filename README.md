@@ -517,7 +517,7 @@ let manhattan = try await provider.distance(from: v1, to: v2, metric: .manhattan
 | Use Case | Recommended Kernel | Notes |
 |----------|-------------------|-------|
 | Standard top-k | `TopKSelectionKernel` | General purpose |
-| Memory-constrained | `FusedL2TopKKernel` | Avoids full distance matrix, auto-fallback for K > 8 |
+| Memory-constrained | `FusedL2TopKKernel` | No distance matrix up to 768 dimensions with K ≤ 8; exact two-pass routes otherwise |
 | Large datasets | `FusedL2TopKKernel` | Uses chunked GPU merge for memory efficiency |
 | SIMD-optimized | `WarpOptimizedSelectionKernel` | Small k values (k ≤ 32) |
 
@@ -590,16 +590,16 @@ Typical speedups over CPU implementations:
 
 ### Fused L2 Top-K Kernel
 
-The `FusedL2TopKKernel` uses different strategies based on K:
+The `FusedL2TopKKernel` chooses a kernel route from the dimension and K. It serves up to 4,096 dimensions and K = 128, and every route returns the exact K nearest rows:
 
-| K Range | Strategy | Memory |
-|---------|----------|--------|
-| K ≤ 8 | Fused single-pass | O(Q × K) - no distance matrix |
-| 8 < K ≤ 32 | Two-pass with warp selection | O(Q × N) distance matrix |
-| K > 32 | Two-pass with standard selection | O(Q × N) distance matrix |
-| Large N | Chunked GPU merge | Bounded by `maxDistanceMatrixBytes` |
+| Shape | Route | Memory |
+|-------|-------|--------|
+| Dimension ≤ 768 and K ≤ 8 | Fused single-pass | O(Q × K) - no distance matrix |
+| Otherwise, K ≤ 32 | Two-pass with warp selection | O(Q × N) distance matrix |
+| Otherwise, K > 32 | Two-pass with standard selection | O(Q × N) distance matrix |
+| Any two-pass shape whose matrix is over `maxDistanceMatrixBytes` | Chunked, merged on the GPU | Bounded by `maxDistanceMatrixBytes` |
 
-For K > 8, the kernel automatically falls back to a two-pass approach. For very large datasets, it uses chunked processing with GPU-side merge to stay within memory bounds.
+Above 768 dimensions every K takes a two-pass route, K ≤ 8 included, so a 1,024-dimension search builds the distance matrix (in chunks of at most `maxDistanceMatrixBytes`, 64 MiB by default). `FusedL2TopKKernel.route(for:config:)` returns the route a shape will take, and the result's `route` reports the one that served it.
 
 ### IVF Index (Work in Progress)
 

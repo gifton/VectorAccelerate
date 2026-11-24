@@ -46,7 +46,13 @@ shape the fused kernel cannot, a dimension above 768 as well as a K above 8, thr
 two-pass route, up to 4,096 dimensions. `FusedL2TopKKernel.fusedRouteCanServe(dimension:k:)`
 is the one place that states the fused limits, `FusedL2TopKCapabilityTests
 .testShaderLimitsMatchSwiftCapabilityConstants` holds them equal to the shader's, and
-`FusedL2TopKRouteMatrixTests` covers every route on every shipped library.
+`FusedL2TopKRouteMatrixTests` covers every route on every shipped library. The callers the
+old limit shielded are covered by `FusedRouteCallerTests`, and IVF search through the index by
+`IVFValidationTests.testCommonEmbeddingDimensions` and
+`.testIndexIVFSearchAbove768DimensionsOnEveryShippedLibrary`. The first of those asserted,
+until 23 November 2026, that 1,024 and 1,536 dimensions were refused "under the existing
+fused coarse-path cap"; that refusal is gone, and the limit that remains is 4,096 dimensions
+(`FusedRouteCallerTests.testIndexesRefuseDimensionsAboveTheKernelLimit`).
 
 Measured static footprint is now **6,160 bytes normally and 12,308 bytes instrumented**,
 for both plugin and runtime compilation in debug. Compiler alignment means reported
