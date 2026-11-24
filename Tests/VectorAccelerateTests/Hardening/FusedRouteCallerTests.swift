@@ -198,6 +198,78 @@ final class FusedRouteCallerTests: XCTestCase {
         }
     }
 
+    /// The list-search kernel copies the query into thread storage up to 2,048 dimensions and reads it from
+    /// the device buffer above that. No search could reach either branch above 768 dimensions while coarse
+    /// quantisation threw, so both are new ground: 1,024 and 2,048 on the cached side, 2,049 and 4,096 on
+    /// the other. Exact rows and distance bits, on every shipped library.
+    func testIVFListSearchOnBothSidesOfItsQueryCacheLimit() async throws {
+        try await ShippedKernelContexts.forEach { context, library in
+            for dimension in [1024, 2048, 2049, 4096] {
+                let fixture = IVFExactFixture(dimension: dimension, seed: 53)
+                for (nprobe, k) in [(8, 5), (9, 8), (12, 8)] {
+                    try await assertIVFSearch(
+                        context: context, fixture: fixture, nprobe: nprobe, k: k,
+                        expectedCoarseRoute: .twoPassWarpSelection,
+                        "\(library), dimension \(dimension), nprobe \(nprobe), k \(k)")
+                }
+            }
+        }
+    }
+
+    // MARK: - The limit that remains: 4,096 dimensions
+
+    /// Above 4,096 dimensions nothing is served, and each index says so with an error naming 4,096. This is
+    /// the rejection `IVFValidationTests.testCommonEmbeddingDimensions` used to assert at 1,024 and 1,536
+    /// dimensions, moved to where the limit now is. An IVF index refuses at construction, where its search
+    /// configuration is validated. A flat index constructs and accepts rows, and refuses at search, where
+    /// its kernel parameters are built; that it constructs at all is recorded as a finding, not asserted as
+    /// a contract.
+    func testIndexesRefuseDimensionsAboveTheKernelLimit() async throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal unavailable") }
+        let context = try await Metal4Context()
+
+        _ = try await AcceleratedVectorIndex(
+            configuration: .ivf(dimension: 4096, nlist: 4, nprobe: 4, capacity: 64, routingThreshold: 0), context: context)
+        do {
+            _ = try await AcceleratedVectorIndex(
+                configuration: .ivf(dimension: 4097, nlist: 4, nprobe: 4, capacity: 64, routingThreshold: 0), context: context)
+            XCTFail("an IVF index at 4,097 dimensions must not construct")
+        } catch let IndexError.invalidInput(message) {
+            XCTAssertTrue(message.contains("4096") && message.contains("4097"), message)
+        }
+
+        // Flat at 4,096: served, exactly.
+        let top = KNNFixture.exactIntegers(queryCount: 2, datasetCount: 20, dimension: 4096, selfJoin: false, seed: 67)
+        let topRows = KNNReference.exactSortedRows(top)
+        let served = try await AcceleratedVectorIndex(configuration: .flat(dimension: 4096, capacity: 32), context: context)
+        var handles: [VectorHandle] = []
+        for row in top.dataset { handles.append(try await served.insert(row)) }
+        let found = try await served.search(queries: top.queries, k: 5)
+        for (query, results) in found.enumerated() {
+            XCTAssertEqual(results.results.map(\.id), topRows[query].prefix(5).map { handles[Int($0.index)] }, "query \(query)")
+            XCTAssertEqual(results.results.map(\.distance.bitPattern), topRows[query].prefix(5).map(\.distance.bitPattern),
+                           "query \(query)")
+        }
+
+        // Flat at 4,097: every search throws, single, filtered and batch.
+        let refused = try await AcceleratedVectorIndex(configuration: .flat(dimension: 4097, capacity: 8), context: context)
+        let row = [Float](repeating: 1, count: 4097)
+        _ = try await refused.insert(row)
+        func assertRefused(_ label: String, _ search: () async throws -> Void) async {
+            do {
+                try await search()
+                XCTFail("\(label): a flat search at 4,097 dimensions must throw")
+            } catch let IndexError.invalidInput(message) {
+                XCTAssertTrue(message.contains("dimension 4097") && message.contains("4096"), "\(label): \(message)")
+            } catch {
+                XCTFail("\(label): threw \(error), not IndexError.invalidInput")
+            }
+        }
+        await assertRefused("single") { _ = try await refused.search(query: row, k: 1) }
+        await assertRefused("filtered") { _ = try await refused.search(query: row, k: 1) { _, _ in true } }
+        await assertRefused("batch") { _ = try await refused.search(queries: [row], k: 1) }
+    }
+
     // MARK: - HDBSCAN at 1,024 dimensions
 
     /// Total weight of a minimum spanning tree over `count` points by Prim's algorithm, in Double.
