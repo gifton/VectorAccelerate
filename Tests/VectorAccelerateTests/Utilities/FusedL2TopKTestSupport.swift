@@ -311,7 +311,16 @@ struct KNNExactCase: @unchecked Sendable {
         XCTAssertEqual(result.route, expectedRoute, "\(label): reported route", file: file, line: line)
         XCTAssertEqual(result.route, FusedL2TopKKernel.route(for: parameters, config: config),
                        "\(label): reported route differs from the route query", file: file, line: line)
+        try assertMatchesReference(result, k: k, withDistances: config.includeDistances, label, file: file, line: line)
+        return result
+    }
 
+    /// Holds a result, however it was obtained, to the reference: all `numQueries × k` indices, sentinel
+    /// padding included, and the distance bit patterns when `withDistances` (otherwise `distances` is nil).
+    func assertMatchesReference(
+        _ result: Metal4FusedL2TopKResult, k: Int, withDistances: Bool, _ label: String,
+        file: StaticString = #filePath, line: UInt = #line
+    ) throws {
         let slots = fixture.queries.count * k
         XCTAssertEqual(result.numQueries, fixture.queries.count, label, file: file, line: line)
         XCTAssertEqual(result.k, k, label, file: file, line: line)
@@ -319,7 +328,7 @@ struct KNNExactCase: @unchecked Sendable {
 
         KNNAssert.same(KNNBuffers.read(result.indices, as: UInt32.self, count: slots), expected.indices,
                        k: k, "\(label): indices", file: file, line: line)
-        if config.includeDistances {
+        if withDistances {
             let distances = try XCTUnwrap(result.distances, "\(label): distances missing", file: file, line: line)
             KNNAssert.same(KNNBuffers.read(distances, as: Float.self, count: slots).map(\.bitPattern),
                            expected.distances.map(\.bitPattern),
@@ -327,7 +336,6 @@ struct KNNExactCase: @unchecked Sendable {
         } else {
             XCTAssertNil(result.distances, "\(label): distances were not asked for", file: file, line: line)
         }
-        return result
     }
 }
 

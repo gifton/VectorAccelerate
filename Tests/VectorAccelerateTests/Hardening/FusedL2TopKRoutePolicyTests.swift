@@ -290,6 +290,88 @@ final class FusedL2TopKRoutePolicyTests: XCTestCase {
         }
     }
 
+    // MARK: - The other public entries
+    //
+    // `chunkedFindNearestNeighbors` and the VectorCore overload of `findNearestNeighbors` build
+    // `FusedL2TopKParameters` and call `execute`, so the old guard shielded them above 768 dimensions like
+    // every other caller. Neither had a test at any dimension.
+
+    /// `chunkedFindNearestNeighbors` turns `chunkSize` rows into a distance-matrix guardrail of
+    /// `queryCount × chunkSize × 4` bytes and lets the router decide. Q 5 × N 150 is a 3,000-byte matrix; a
+    /// chunk of 37 rows is a 740-byte guardrail, which gives five chunks of 37, 37, 37, 37 and 2 rows.
+    func testChunkedEntryFollowsTheRouterAndMatchesTheReference() async throws {
+        try await ShippedKernelContexts.forEach { context, library in
+            let kernel = try await FusedL2TopKKernel(context: context)
+            let device = context.device.rawDevice
+            let wide = try KNNExactCase(
+                fixture: .exactIntegers(queryCount: 5, datasetCount: 150, dimension: 769, selfJoin: false, seed: 79),
+                device: device)
+            let narrow = try KNNExactCase(
+                fixture: .exactIntegers(queryCount: 5, datasetCount: 150, dimension: 64, selfJoin: false, seed: 79),
+                device: device)
+
+            let cases: [(exact: KNNExactCase, k: Int, chunkSize: Int, route: FusedL2TopKRoute)] = [
+                // 769 dimensions: nothing is fused, so every k is chunked when the chunk is smaller than the dataset.
+                (wide, 8, 37, .chunkedGPUMerge),
+                (wide, 9, 37, .chunkedGPUMerge),
+                (wide, 33, 37, .chunkedGPUMerge),
+                // A chunk that holds the whole dataset: the matrix is not larger than the guardrail.
+                (wide, 9, 150, .twoPassWarpSelection),
+                (wide, 33, 150, .twoPassStandardSelection),
+                // A chunk larger than any dataset. `queryCount × chunkSize × 4` overflows `Int`; that used to
+                // trap. It means "no guardrail".
+                (wide, 9, .max, .twoPassWarpSelection),
+                (wide, 33, .max / 2, .twoPassStandardSelection),
+                // 64 dimensions, k 8: the fused route materialises no matrix, so the chunk size does not move it.
+                (narrow, 8, 37, .fused),
+                (narrow, 9, 37, .chunkedGPUMerge),
+            ]
+            for testCase in cases {
+                let dimension = testCase.exact.fixture.dimension
+                let label = "\(library), dimension \(dimension), k \(testCase.k), chunkSize \(testCase.chunkSize)"
+                let result = try await kernel.chunkedFindNearestNeighbors(
+                    queries: testCase.exact.queries, dataset: testCase.exact.dataset,
+                    queryCount: 5, datasetCount: 150, dimension: dimension, k: testCase.k, chunkSize: testCase.chunkSize)
+                XCTAssertEqual(result.route, testCase.route, "\(label): route")
+                try testCase.exact.assertMatchesReference(result, k: testCase.k, withDistances: true, label)
+            }
+
+            // A chunk of no rows is not a chunk. It used to become a 1-byte guardrail: one command buffer
+            // per dataset row, and no error.
+            for chunkSize in [0, -1] {
+                do {
+                    _ = try await kernel.chunkedFindNearestNeighbors(
+                        queries: wide.queries, dataset: wide.dataset,
+                        queryCount: 5, datasetCount: 150, dimension: 769, k: 9, chunkSize: chunkSize)
+                    XCTFail("\(library): chunkSize \(chunkSize) must throw")
+                } catch let error as VectorError {
+                    XCTAssertEqual(error.kind, .invalidData, "\(library), chunkSize \(chunkSize): \(error)")
+                }
+            }
+        }
+    }
+
+    /// The overload taking VectorCore vectors, at 769 dimensions: default configuration, distances included.
+    func testVectorCoreOverloadAt769Dimensions() async throws {
+        let fixture = KNNFixture.exactIntegers(queryCount: 5, datasetCount: 150, dimension: 769, selfJoin: false, seed: 83)
+        let rows = KNNReference.exactSortedRows(fixture)
+        let queries = fixture.queries.map { DynamicVector($0) }
+        let dataset = fixture.dataset.map { DynamicVector($0) }
+
+        try await ShippedKernelContexts.forEach { context, library in
+            let kernel = try await FusedL2TopKKernel(context: context)
+            for k in [8, 33] {
+                let found = try await kernel.findNearestNeighbors(queries: queries, dataset: dataset, k: k)
+                XCTAssertEqual(found.count, 5, "\(library), k \(k)")
+                for (query, row) in found.enumerated() {
+                    XCTAssertEqual(row.map { UInt32($0.index) }, rows[query].prefix(k).map(\.index), "\(library), k \(k), query \(query)")
+                    XCTAssertEqual(row.map(\.distance.bitPattern), rows[query].prefix(k).map(\.distance.bitPattern),
+                                   "\(library), k \(k), query \(query)")
+                }
+            }
+        }
+    }
+
     // MARK: - Shapes that cannot be sized
 
     /// With chunking switched off, a 2^32 − 1 by 2^32 − 1 shape asks for a distance matrix of about 2^66

@@ -729,6 +729,12 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
 
     /// Process large dataset in chunks for datasets exceeding GPU memory.
     ///
+    /// `chunkSize` rows become a distance-matrix limit of `queryCount × chunkSize × 4` bytes, and the call
+    /// goes through `execute` with that limit, so the route is still the router's: a shape the fused
+    /// kernel serves stays fused, and anything else is chunked with the GPU merge when its distance matrix
+    /// is larger than the limit. The result's `route` says which
+    /// (`FusedL2TopKRoutePolicyTests.testChunkedEntryFollowsTheRouterAndMatchesTheReference`).
+    ///
     /// - Parameters:
     ///   - queries: Query vectors buffer
     ///   - dataset: Dataset vectors buffer
@@ -736,8 +742,11 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
     ///   - datasetCount: Total number of dataset vectors
     ///   - dimension: Vector dimension
     ///   - k: Number of nearest neighbors
-    ///   - chunkSize: Vectors to process per chunk
+    ///   - chunkSize: Vectors to process per chunk. A value so large that the byte limit overflows `Int`
+    ///     means no limit.
     /// - Returns: Final top-k results
+    /// - Throws: `VectorError.invalidInput` when `chunkSize` is below 1; `IndexError.invalidInput` for a
+    ///   shape `FusedL2TopKParameters` refuses.
     public func chunkedFindNearestNeighbors(
         queries: any MTLBuffer,
         dataset: any MTLBuffer,
@@ -747,9 +756,10 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
         k: Int,
         chunkSize: Int = 100_000
     ) async throws -> Metal4FusedL2TopKResult {
-        // Goes through execute() with a guardrail sized to `chunkSize` rows, so the route is still the
-        // router's: a shape the fused kernel serves stays fused, and anything else is chunked with the
-        // GPU merge when its distance matrix exceeds that guardrail. The result's `route` says which.
+        // A chunk of no rows used to become a 1-byte limit: one command buffer per dataset row, no error.
+        guard chunkSize >= 1 else {
+            throw VectorError.invalidInput("chunkSize must be at least 1 row, got \(chunkSize)")
+        }
         let params = try FusedL2TopKParameters(
             numQueries: queryCount,
             numDataset: datasetCount,
@@ -758,8 +768,9 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
         )
 
         // Convert chunkSize into a byte limit for the distance matrix:
-        // distanceBytesPerChunk = Q * chunkSize * sizeof(Float)
-        let maxBytes = max(1, queryCount * chunkSize * MemoryLayout<Float>.size)
+        // distanceBytesPerChunk = Q * chunkSize * sizeof(Float). The product used to be unchecked and
+        // trapped for a large chunkSize; one that overflows is no limit.
+        let maxBytes = Self.distanceMatrixBytes(numQueries: queryCount, numDataset: chunkSize) ?? Int.max
 
         return try await execute(
             queries: queries,
