@@ -131,9 +131,7 @@ final class ShaderLibraryCompletenessTests: XCTestCase {
             .deletingLastPathComponent()   // → Sources/VectorAccelerate/
         let regex = try NSRegularExpression(
             pattern: #"getPipeline(?:State)?\(functionName:\s*"([A-Za-z_][A-Za-z0-9_]*)""#)
-        // VA3-021 open item: VectorCoreIntegration's public multiply() has always thrown —
-        // the "vectorMultiply" kernel never existed in any library.
-        let openLedgerPhantoms: Set<String> = ["vectorMultiply"]
+        // The final vectorMultiply phantom is closed by IntegrationBoundaryTests.
 
         var phantoms: [String] = []
         let enumerator = try XCTUnwrap(FileManager.default.enumerator(
@@ -143,7 +141,7 @@ final class ShaderLibraryCompletenessTests: XCTestCase {
             let range = NSRange(source.startIndex..., in: source)
             for match in regex.matches(in: source, range: range) {
                 let name = String(source[Range(match.range(at: 1), in: source)!])
-                if !kernels.contains(name) && !openLedgerPhantoms.contains(name) {
+                if !kernels.contains(name) {
                     phantoms.append("\(url.lastPathComponent): \(name)")
                 }
             }

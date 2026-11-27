@@ -70,37 +70,15 @@ public actor AcceleratedVectorOperations: VectorOperationsProvider {
             encoder.dispatchThreadgroups(threadgroups, threadsPerThreadgroup: threadsPerGroup)
         }
 
-        let result = resultBuffer.copyData(as: Float.self)
+        let result = resultBuffer.copyData(as: Float.self, count: a.count)
         return try T(result)
     }
 
     public func multiply<T: VectorProtocol>(_ v1: T, _ v2: T) async throws -> T where T.Scalar == Float {
-        let a = v1.toArray()
-        let b = v2.toArray()
-
-        // Get buffers
-        let bufferA = try await context.getBuffer(for: a)
-        let bufferB = try await context.getBuffer(for: b)
-        let resultBuffer = try await context.getBuffer(size: a.count * MemoryLayout<Float>.size)
-
-        // Get pipeline
-        let pipeline = try await context.getPipeline(functionName: "vectorMultiply")
-        let (threadsPerGroup, threadgroups) = await context.calculateThreadGroups(for: a.count)
-
-        // Execute
-        try await context.executeAndWait { commandBuffer, encoder in
-            encoder.setComputePipelineState(pipeline)
-            encoder.setBuffer(bufferA.buffer, offset: 0, index: 0)
-            encoder.setBuffer(bufferB.buffer, offset: 0, index: 1)
-            encoder.setBuffer(resultBuffer.buffer, offset: 0, index: 2)
-
-            var dim = UInt32(a.count)
-            encoder.setBytes(&dim, length: MemoryLayout<UInt32>.size, index: 3)
-
-            encoder.dispatchThreadgroups(threadgroups, threadsPerThreadgroup: threadsPerGroup)
-        }
-
-        let result = resultBuffer.copyData(as: Float.self)
+        // The former vectorMultiply pipeline name had no shader. Use the bound binary-operation entry.
+        // IntegrationBoundaryTests.testVectorProviderMultiplyUsesRealKernel checks the public result.
+        let kernel = try await ElementwiseKernel(context: context)
+        let result = try await kernel.multiply(v1.toArray(), v2.toArray())
         return try T(result)
     }
 
