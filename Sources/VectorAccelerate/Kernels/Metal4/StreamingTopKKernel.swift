@@ -172,11 +172,8 @@ public struct Metal4StreamingResult: Sendable {
 
 // MARK: - Internal Params
 
-/// Parameters for streaming init kernel.
-internal struct StreamingInitParams: Sendable {
-    var K: UInt32
-    var Q: UInt32
-}
+// The init and finalize kernels take K and the query count as two separate `uint` arguments (buffer
+// indices 2 and 3), so they have no parameter struct.
 
 /// Parameters for streaming process chunk kernel.
 internal struct StreamingProcessParams: Sendable {
@@ -320,8 +317,15 @@ public final class StreamingTopKKernel: @unchecked Sendable, Metal4Kernel {
             encoder.setBuffer(distanceBuffer, offset: 0, index: 0)
             encoder.setBuffer(indexBuffer, offset: 0, index: 1)
 
-            var params = StreamingInitParams(K: UInt32(config.k), Q: UInt32(config.queryCount))
-            encoder.setBytes(&params, length: MemoryLayout<StreamingInitParams>.size, index: 2)
+            // `streaming_topk_init` declares K at index 2 and the query count at index 3, as two
+            // separate arguments. One eight-byte struct at index 2 used to stand for both, which left
+            // index 3 unbound: the shader then took its query count from nowhere, initialised nothing,
+            // and every later result was wrong
+            // (StreamingTopKBindingTests.testStreamingMatchesTheReferenceAcrossChunks).
+            var kValue = UInt32(config.k)
+            var queryCount = UInt32(config.queryCount)
+            encoder.setBytes(&kValue, length: MemoryLayout<UInt32>.size, index: 2)
+            encoder.setBytes(&queryCount, length: MemoryLayout<UInt32>.size, index: 3)
 
             let totalElements = config.queryCount * config.k
             let optimalThreads = min(initPipeline.maxTotalThreadsPerThreadgroup, 256)
@@ -417,15 +421,16 @@ public final class StreamingTopKKernel: @unchecked Sendable, Metal4Kernel {
         }
         finalIndices.label = "StreamingTopK.finalIndices"
 
-        // Copy and sort in a single command buffer
-        try await context.executeAndWait { [self] commandBuffer, encoder in
-            // First, use blit encoder to copy from private to shared
-            encoder.endEncoding()
-
-            guard let blitEncoder = commandBuffer.makeBlitCommandEncoder() else {
-                return
-            }
-
+        // Copy the running state out of private memory, then sort it in place, as two submissions.
+        //
+        // The two steps used to share one command buffer: the closure ended the encoder that
+        // `executeAndWait` had handed it and made a blit encoder and a second compute encoder of its own.
+        // `executeAndWait` then ended its encoder a second time, which Metal API validation refuses
+        // ("invalid usage because encoding has ended"), and a failure to make either encoder returned
+        // without an error and left the result unsorted or uncopied. Each step now runs on the encoder the
+        // context owns (StreamingTopKBindingTests.testStreamingMatchesTheReferenceAcrossChunks, which
+        // aborted here under MTL_DEBUG_LAYER=1).
+        try await context.executeBlitAndWait { _, blitEncoder in
             blitEncoder.copy(
                 from: state.runningDistances,
                 sourceOffset: 0,
@@ -433,7 +438,6 @@ public final class StreamingTopKKernel: @unchecked Sendable, Metal4Kernel {
                 destinationOffset: 0,
                 size: distanceSize
             )
-
             blitEncoder.copy(
                 from: state.runningIndices,
                 sourceOffset: 0,
@@ -441,32 +445,29 @@ public final class StreamingTopKKernel: @unchecked Sendable, Metal4Kernel {
                 destinationOffset: 0,
                 size: indexSize
             )
+        }
 
-            blitEncoder.endEncoding()
+        try await context.executeAndWait { [self] _, encoder in
+            encoder.setComputePipelineState(finalizePipeline)
+            encoder.label = "StreamingTopKFinalize"
 
-            // Then sort using compute encoder
-            guard let sortEncoder = commandBuffer.makeComputeCommandEncoder() else {
-                return
-            }
+            encoder.setBuffer(finalDistances, offset: 0, index: 0)
+            encoder.setBuffer(finalIndices, offset: 0, index: 1)
 
-            sortEncoder.setComputePipelineState(finalizePipeline)
-            sortEncoder.label = "StreamingTopKFinalize"
-
-            sortEncoder.setBuffer(finalDistances, offset: 0, index: 0)
-            sortEncoder.setBuffer(finalIndices, offset: 0, index: 1)
-
-            var params = StreamingInitParams(K: UInt32(config.k), Q: UInt32(config.queryCount))
-            sortEncoder.setBytes(&params, length: MemoryLayout<StreamingInitParams>.size, index: 2)
+            // `streaming_topk_finalize` takes K at index 2 and the query count at index 3, like the
+            // init kernel.
+            var kValue = UInt32(config.k)
+            var queryCount = UInt32(config.queryCount)
+            encoder.setBytes(&kValue, length: MemoryLayout<UInt32>.size, index: 2)
+            encoder.setBytes(&queryCount, length: MemoryLayout<UInt32>.size, index: 3)
 
             let optimalThreads = min(finalizePipeline.maxTotalThreadsPerThreadgroup, 256)
             let numThreadgroups = (config.queryCount + optimalThreads - 1) / optimalThreads
 
-            sortEncoder.dispatchThreadgroups(
+            encoder.dispatchThreadgroups(
                 MTLSize(width: numThreadgroups, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: optimalThreads, height: 1, depth: 1)
             )
-
-            sortEncoder.endEncoding()
         }
 
         return Metal4StreamingResult(
