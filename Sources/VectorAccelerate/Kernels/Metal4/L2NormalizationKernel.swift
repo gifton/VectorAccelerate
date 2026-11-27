@@ -39,7 +39,7 @@ public struct L2NormalizationParameters: Sendable {
     /// representable), which is what matches VectorCore's CPU behavior.
     public let epsilon: Float
     /// Whether to store norms
-    public let storeNorms: UInt8
+    public fileprivate(set) var storeNorms: UInt8
     /// Padding for alignment
     private let padding: (UInt8, UInt8, UInt8) = (0, 0, 0)
 
@@ -189,6 +189,13 @@ public final class L2NormalizationKernel: @unchecked Sendable, Metal4Kernel, Fus
     private let pipeline1536: any MTLComputePipelineState
     private let pipelineInplace: any MTLComputePipelineState
 
+    /// Bound in place of a norms buffer when the caller passes none. All five shaders declare that buffer,
+    /// and Metal API validation aborts the process on a dispatch that leaves a declared buffer unbound.
+    /// The shaders never write it: `encode` and `encodeInPlace` clear `store_norms` whenever they bind it.
+    /// `OptionalBufferArgumentTests.testL2NormalizationWithoutNorms` reads it back after every call and
+    /// requires it to be intact, which is why it is not private.
+    internal let absentNormsBuffer: any MTLBuffer
+
     // MARK: - Initialization
 
     /// Create a Metal 4 L2 Normalization kernel.
@@ -213,6 +220,7 @@ public final class L2NormalizationKernel: @unchecked Sendable, Metal4Kernel, Fus
         self.pipeline768 = try await device.makeComputePipelineStateViaDescriptor(function: func768)
         self.pipeline1536 = try await device.makeComputePipelineStateViaDescriptor(function: func1536)
         self.pipelineInplace = try await device.makeComputePipelineStateViaDescriptor(function: inplaceFunc)
+        self.absentNormsBuffer = try device.makeAbsentBufferStandIn(label: "L2Normalize.absentNorms")
     }
 
     // MARK: - Pipeline Selection
@@ -239,7 +247,24 @@ public final class L2NormalizationKernel: @unchecked Sendable, Metal4Kernel, Fus
 
     // MARK: - Encode API
 
+    /// What to bind for the norms, and the parameters to bind with it. With a buffer, that buffer and the
+    /// caller's parameters. Without one, the stand-in and the parameters with `storeNorms` cleared, so the
+    /// shader does not write norms it has nowhere to put. The binding and the flag come from the one
+    /// optional, here and nowhere else.
+    private func normsBinding(
+        for norms: (any MTLBuffer)?, parameters: L2NormalizationParameters
+    ) -> (buffer: any MTLBuffer, parameters: L2NormalizationParameters) {
+        if let norms { return (norms, parameters) }
+        var withoutNorms = parameters
+        withoutNorms.storeNorms = 0
+        return (absentNormsBuffer, withoutNorms)
+    }
+
     /// Encode L2 normalization into an existing encoder (out-of-place).
+    ///
+    /// With `norms` nil no norms are stored, whatever `parameters.storeNorms` says. With a buffer, norms
+    /// are stored when `parameters.storeNorms` is set, one `Float` per vector; the buffer's length is the
+    /// caller's responsibility.
     @discardableResult
     public func encode(
         into encoder: any MTLComputeCommandEncoder,
@@ -257,12 +282,13 @@ public final class L2NormalizationKernel: @unchecked Sendable, Metal4Kernel, Fus
         encoder.setComputePipelineState(pipeline)
         encoder.label = "L2Normalize (dim=\(parameters.dimension))"
 
+        let (normsBinding, params) = normsBinding(for: norms, parameters: parameters)
+        var boundParameters = params
+
         encoder.setBuffer(input, offset: 0, index: 0)
         encoder.setBuffer(output, offset: 0, index: 1)
-        encoder.setBuffer(norms, offset: 0, index: 2)
-
-        var params = parameters
-        encoder.setBytes(&params, length: MemoryLayout<L2NormalizationParameters>.stride, index: 3)
+        encoder.setBuffer(normsBinding, offset: 0, index: 2)
+        encoder.setBytes(&boundParameters, length: MemoryLayout<L2NormalizationParameters>.stride, index: 3)
 
         // One thread per vector
         let config = Metal4ThreadConfiguration.linear(
@@ -280,6 +306,8 @@ public final class L2NormalizationKernel: @unchecked Sendable, Metal4Kernel, Fus
     }
 
     /// Encode in-place L2 normalization into an existing encoder.
+    ///
+    /// `norms` is treated as in `encode(into:input:output:norms:parameters:)`.
     @discardableResult
     public func encodeInPlace(
         into encoder: any MTLComputeCommandEncoder,
@@ -290,11 +318,12 @@ public final class L2NormalizationKernel: @unchecked Sendable, Metal4Kernel, Fus
         encoder.setComputePipelineState(pipelineInplace)
         encoder.label = "L2NormalizeInPlace (dim=\(parameters.dimension))"
 
-        encoder.setBuffer(vectors, offset: 0, index: 0)
-        encoder.setBuffer(norms, offset: 0, index: 1)
+        let (normsBinding, params) = normsBinding(for: norms, parameters: parameters)
+        var boundParameters = params
 
-        var params = parameters
-        encoder.setBytes(&params, length: MemoryLayout<L2NormalizationParameters>.stride, index: 2)
+        encoder.setBuffer(vectors, offset: 0, index: 0)
+        encoder.setBuffer(normsBinding, offset: 0, index: 1)
+        encoder.setBytes(&boundParameters, length: MemoryLayout<L2NormalizationParameters>.stride, index: 2)
 
         let config = Metal4ThreadConfiguration.linear(
             count: Int(parameters.numVectors),

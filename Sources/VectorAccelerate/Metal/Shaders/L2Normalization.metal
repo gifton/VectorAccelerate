@@ -245,8 +245,9 @@ kernel void l2_normalize_general_kernel(
     // Phase 1: Compute Norm (pre-scaled, overflow- and underflow-safe)
     L2NormFactor f = l2_norm_factor(current_input, params.dimension);
 
-    // Store norm if requested (Metal safely handles nullptr if the buffer wasn't bound)
-    if (params.store_norms && norms != nullptr) {
+    // Store the norm if requested. A norms buffer is always bound; when the caller has none, the host
+    // binds its stand-in and clears store_norms, so the stand-in is never written.
+    if (params.store_norms) {
         norms[tid] = f.norm;
     }
 
@@ -273,7 +274,7 @@ kernel void l2_normalize_inplace_kernel(
     L2NormFactor f = l2_norm_factor(current_vector, params.dimension);
 
     // Store norm if requested
-    if (params.store_norms && norms != nullptr) {
+    if (params.store_norms) {
         norms[tid] = f.norm;
     }
 
@@ -347,7 +348,7 @@ void l2_normalize_optimized_impl(
     f.normalizable = (scaled_norm > VA_NORM_MIN_SCALED) && (scaled_norm < VA_NORM_MAX_SCALED);
 
     // Store norm if requested
-    if (params.store_norms && norms != nullptr) {
+    if (params.store_norms) {
         norms[tid] = f.norm;
     }
 

@@ -50,6 +50,10 @@ final class OptionalBufferArgumentTests: XCTestCase {
             ("testScalarQuantizationWithoutPerChannelBuffers", .passesNil),
         "ScalarQuantizationKernel.swift: encodeDequantize(zeroPoints)":
             ("testScalarQuantizationWithoutPerChannelBuffers", .passesNil),
+        "L2NormalizationKernel.swift: encode(norms)": ("testL2NormalizationWithoutNorms", .passesNil),
+        "L2NormalizationKernel.swift: encodeInPlace(norms)": ("testL2NormalizationWithoutNorms", .passesNil),
+        "L2NormalizationKernel.swift: normsBinding(for)":
+            ("testL2NormalizationWithoutNorms", .through("encode(into:input:output:norms:parameters:)")),
         "ScalarQuantizationKernel.swift: channelBindings(scales)":
             ("testScalarQuantizationWithoutPerChannelBuffers", .through("encodeQuantize(into:input:output:scales:zeroPoints:parameters:)")),
         "ScalarQuantizationKernel.swift: channelBindings(zeroPoints)":
@@ -380,6 +384,89 @@ final class OptionalBufferArgumentTests: XCTestCase {
             }
             XCTAssertEqual(KNNBuffers.read(rawCodes, as: Int8.self, count: 8), [-3, -2, -1, 0, -1, 1, 3, 5],
                            "\(library): direct dispatch with zero padding and both buffers")
+        }
+    }
+
+    // MARK: - L2 normalization
+
+    /// `L2NormalizationKernel` with no norms buffer: `normalize(storeNorms: false)`, `encode(norms: nil)` and
+    /// `encodeInPlace(norms: nil)` bind the kernel's stand-in and clear the shader's `store_norms`, whatever
+    /// the caller's parameters say, so the stand-in is never written.
+    ///
+    /// The rows have one nonzero entry each, so every summation order gives the same norm and the outputs
+    /// of the specialised kernels (512, 768, 1536), the general kernel (100) and the in-place kernel can be
+    /// compared bit for bit with a run that does store norms.
+    ///
+    /// Besides the abort under `MTL_DEBUG_LAYER=1`, this test fails in any run if `store_norms` reaches the
+    /// shader set while the stand-in is bound: the stand-in then holds the norms and is no longer intact.
+    func testL2NormalizationWithoutNorms() async throws {
+        try await ShippedKernelContexts.forEach { context, library in
+            let kernel = try await L2NormalizationKernel(context: context)
+            let device = context.device.rawDevice
+
+            for dimension in [100, 512, 768, 1536] {
+                let label = "\(library), dimension \(dimension)"
+                var rows = [[Float]](repeating: [Float](repeating: 0, count: dimension), count: 3)
+                rows[0][0] = 4
+                rows[1][1] = -8
+                let flat = rows.flatMap { $0 }
+                var expected = rows
+                expected[0][0] = 1
+                expected[1][1] = -1
+
+                // 1. With norms: the reference for the runs without.
+                let withNorms = try await kernel.normalize(rows, storeNorms: true)
+                let reference = withNorms.asArrays().flatMap { $0 }
+                XCTAssertEqual(reference.count, flat.count, label)
+                for (index, value) in reference.enumerated() where abs(value - expected.flatMap { $0 }[index]) > 1e-6 {
+                    XCTFail("\(label): element \(index) is \(value), expected \(expected.flatMap { $0 }[index])")
+                    break
+                }
+                let norms = try XCTUnwrap(withNorms.normsAsArray(), "\(label): norms were asked for")
+                XCTAssertEqual(norms.count, 3, label)
+                if norms.count == 3 {
+                    XCTAssertEqual(norms[0], 4, accuracy: 4e-6, "\(label): norm of row 0")
+                    XCTAssertEqual(norms[1], 8, accuracy: 8e-6, "\(label): norm of row 1")
+                    XCTAssertEqual(norms[2], 0, "\(label): norm of the zero row")
+                }
+                let referenceBits = reference.map(\.bitPattern)
+
+                // 2. The array entry without norms.
+                let without = try await kernel.normalize(rows, storeNorms: false)
+                XCTAssertNil(without.norms, "\(label): no norms were asked for")
+                XCTAssertEqual(without.asArrays().flatMap { $0 }.map(\.bitPattern), referenceBits,
+                               "\(label): normalize without norms")
+
+                // 3. encode with no norms buffer, although the parameters ask for norms.
+                let input = try self.buffer(flat, device)
+                let output = try self.buffer([Float](repeating: -12345, count: flat.count), device)
+                let asking = L2NormalizationParameters(numVectors: 3, dimension: dimension, storeNorms: true)
+                try await context.executeAndWait { _, encoder in
+                    kernel.encode(into: encoder, input: input, output: output, norms: nil, parameters: asking)
+                }
+                XCTAssertEqual(self.floats(output, flat.count).map(\.bitPattern), referenceBits,
+                               "\(label): encode with no norms buffer")
+
+                // 4. encodeInPlace, without and with a norms buffer.
+                let inPlace = try self.buffer(flat, device)
+                try await context.executeAndWait { _, encoder in
+                    kernel.encodeInPlace(into: encoder, vectors: inPlace, norms: nil, parameters: asking)
+                }
+                XCTAssertEqual(self.floats(inPlace, flat.count).map(\.bitPattern), referenceBits,
+                               "\(label): encodeInPlace with no norms buffer")
+                let inPlaceWith = try self.buffer(flat, device)
+                let inPlaceNorms = try self.buffer([Float](repeating: -12345, count: 4), device)
+                try await context.executeAndWait { _, encoder in
+                    kernel.encodeInPlace(into: encoder, vectors: inPlaceWith, norms: inPlaceNorms, parameters: asking)
+                }
+                XCTAssertEqual(self.floats(inPlaceWith, flat.count).map(\.bitPattern), referenceBits,
+                               "\(label): encodeInPlace with a norms buffer")
+                XCTAssertEqual(self.floats(inPlaceNorms, 4).map(\.bitPattern), (norms + [-12345]).map(\.bitPattern),
+                               "\(label): encodeInPlace writes the same norms, and nothing past them")
+
+                XCTAssertTrue(AbsentBufferStandIn.isIntact(kernel.absentNormsBuffer),
+                              "\(label): something wrote the stand-in bound in place of a norms buffer")
+            }
         }
     }
 }
