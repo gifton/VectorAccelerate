@@ -494,6 +494,14 @@ final class OptionalBufferArgumentTests: XCTestCase {
     func testParallelReductionWithoutIndexBuffers() async throws {
         try await ShippedKernelContexts.forEach { context, library in
             let kernel = try await ParallelReductionKernel(context: context)
+            for operation in [Metal4ReductionOperation.argMin, .argMax] {
+                let result = try await kernel.reduce([Float(7)], operation: operation)
+                XCTAssertEqual(result.index, 0, library)
+                XCTAssertEqual(result.value.bitPattern, Float(7).bitPattern, library)
+            }
+        }
+        try await ShippedKernelContexts.forEach { context, library in
+            let kernel = try await ParallelReductionKernel(context: context)
             let device = context.device.rawDevice
 
             // (element count, where the one minimum is planted, where the two equal maxima are planted)

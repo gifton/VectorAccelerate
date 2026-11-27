@@ -246,7 +246,7 @@ public final class ParallelReductionKernel: @unchecked Sendable, Metal4Kernel {
 
         return Metal4ReductionResult(
             value: result.value,
-            index: result.index,
+            index: operation.returnsIndex && count == 1 ? 0 : result.index,
             executionTime: executionTime,
             passes: passes
         )
@@ -419,9 +419,10 @@ public final class ParallelReductionKernel: @unchecked Sendable, Metal4Kernel {
 
         let sharedIndex: (any MTLBuffer)?
         if indexBuffer != nil {
-            sharedIndex = device.makeBuffer(
+            sharedIndex = try device.makeBufferChecked(
                 length: MemoryLayout<UInt32>.size,
-                options: .storageModeShared
+                options: .storageModeShared,
+                label: "ParallelReduction.indexReadback"
             )
         } else {
             sharedIndex = nil

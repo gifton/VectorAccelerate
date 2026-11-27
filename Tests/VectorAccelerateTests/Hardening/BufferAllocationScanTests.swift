@@ -70,7 +70,7 @@ final class BufferAllocationScanTests: XCTestCase {
         "Sources/VectorAccelerate/Kernels/Metal4/MinkowskiDistanceKernel.swift": 3,
         "Sources/VectorAccelerate/Kernels/Metal4/MutualReachabilityKernel.swift": 10,
         "Sources/VectorAccelerate/Kernels/Metal4/NeuralQuantizationKernel.swift": 2,
-        "Sources/VectorAccelerate/Kernels/Metal4/ParallelReductionKernel.swift": 5,
+        "Sources/VectorAccelerate/Kernels/Metal4/ParallelReductionKernel.swift": 4,
         "Sources/VectorAccelerate/Kernels/Metal4/ProductQuantizationKernel.swift": 10,
         "Sources/VectorAccelerate/Kernels/Metal4/QuantizationStatisticsKernel.swift": 4,
         "Sources/VectorAccelerate/Kernels/Metal4/ScalarQuantizationKernel.swift": 4,
