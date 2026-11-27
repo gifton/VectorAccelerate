@@ -271,9 +271,9 @@ public final class StreamingTopKKernel: @unchecked Sendable, Metal4Kernel {
         }
 
         let device = context.device.rawDevice
-        self.initPipeline = try await device.makeComputePipelineState(function: initFunc)
-        self.processPipeline = try await device.makeComputePipelineState(function: processFunc)
-        self.finalizePipeline = try await device.makeComputePipelineState(function: finalizeFunc)
+        self.initPipeline = try await device.makeComputePipelineStateViaDescriptor(function: initFunc)
+        self.processPipeline = try await device.makeComputePipelineStateViaDescriptor(function: processFunc)
+        self.finalizePipeline = try await device.makeComputePipelineStateViaDescriptor(function: finalizeFunc)
     }
 
     // MARK: - Warm Up

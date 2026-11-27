@@ -241,31 +241,31 @@ public final class BoruvkaMSTKernel: @unchecked Sendable, Metal4Kernel, Dimensio
         }
 
         let device = context.device.rawDevice
-        self.findMinPipeline = try await device.makeComputePipelineState(function: findMinFunc)
-        self.componentReducePipeline = try await device.makeComputePipelineState(function: reduceFunc)
-        self.mergePipeline = try await device.makeComputePipelineState(function: mergeFunc)
+        self.findMinPipeline = try await device.makeComputePipelineStateViaDescriptor(function: findMinFunc)
+        self.componentReducePipeline = try await device.makeComputePipelineStateViaDescriptor(function: reduceFunc)
+        self.mergePipeline = try await device.makeComputePipelineStateViaDescriptor(function: mergeFunc)
 
         // Initialize dimension-optimized pipelines (graceful fallback if not available)
         if let func384 = library.makeFunction(name: "boruvka_find_min_edge_384_kernel") {
-            self.findMinPipeline384 = try await device.makeComputePipelineState(function: func384)
+            self.findMinPipeline384 = try await device.makeComputePipelineStateViaDescriptor(function: func384)
         } else {
             self.findMinPipeline384 = nil
         }
 
         if let func512 = library.makeFunction(name: "boruvka_find_min_edge_512_kernel") {
-            self.findMinPipeline512 = try await device.makeComputePipelineState(function: func512)
+            self.findMinPipeline512 = try await device.makeComputePipelineStateViaDescriptor(function: func512)
         } else {
             self.findMinPipeline512 = nil
         }
 
         if let func768 = library.makeFunction(name: "boruvka_find_min_edge_768_kernel") {
-            self.findMinPipeline768 = try await device.makeComputePipelineState(function: func768)
+            self.findMinPipeline768 = try await device.makeComputePipelineStateViaDescriptor(function: func768)
         } else {
             self.findMinPipeline768 = nil
         }
 
         if let func1536 = library.makeFunction(name: "boruvka_find_min_edge_1536_kernel") {
-            self.findMinPipeline1536 = try await device.makeComputePipelineState(function: func1536)
+            self.findMinPipeline1536 = try await device.makeComputePipelineStateViaDescriptor(function: func1536)
         } else {
             self.findMinPipeline1536 = nil
         }

@@ -216,12 +216,12 @@ public final class UMAPGradientKernel: @unchecked Sendable, Metal4Kernel {
         }
 
         let device = context.device.rawDevice
-        self.edgeGradientPipeline = try await device.makeComputePipelineState(function: edgeGradFunc)
-        self.segmentReducePipeline = try await device.makeComputePipelineState(function: segmentReduceFunc)
-        self.applyGradientPipeline = try await device.makeComputePipelineState(function: applyGradFunc)
-        self.negativeSamplePipeline = try await device.makeComputePipelineState(function: negSampleFunc)
-        self.copyEmbeddingPipeline = try await device.makeComputePipelineState(function: copyEmbeddingFunc)
-        self.accumulateTargetPipeline = try await device.makeComputePipelineState(function: accumulateTargetFunc)
+        self.edgeGradientPipeline = try await device.makeComputePipelineStateViaDescriptor(function: edgeGradFunc)
+        self.segmentReducePipeline = try await device.makeComputePipelineStateViaDescriptor(function: segmentReduceFunc)
+        self.applyGradientPipeline = try await device.makeComputePipelineStateViaDescriptor(function: applyGradFunc)
+        self.negativeSamplePipeline = try await device.makeComputePipelineStateViaDescriptor(function: negSampleFunc)
+        self.copyEmbeddingPipeline = try await device.makeComputePipelineStateViaDescriptor(function: copyEmbeddingFunc)
+        self.accumulateTargetPipeline = try await device.makeComputePipelineStateViaDescriptor(function: accumulateTargetFunc)
     }
 
     // MARK: - Warm Up

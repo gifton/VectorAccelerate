@@ -300,10 +300,10 @@ public final class WarpOptimizedSelectionKernel: @unchecked Sendable, Metal4Kern
             )
         }
 
-        self.warpAscendingPipeline = try await device.makeComputePipelineState(function: warpAsc)
-        self.warpDescendingPipeline = try await device.makeComputePipelineState(function: warpDesc)
-        self.batchAscendingPipeline = try await device.makeComputePipelineState(function: batchAsc)
-        self.batchDescendingPipeline = try await device.makeComputePipelineState(function: batchDesc)
+        self.warpAscendingPipeline = try await device.makeComputePipelineStateViaDescriptor(function: warpAsc)
+        self.warpDescendingPipeline = try await device.makeComputePipelineStateViaDescriptor(function: warpDesc)
+        self.batchAscendingPipeline = try await device.makeComputePipelineStateViaDescriptor(function: batchAsc)
+        self.batchDescendingPipeline = try await device.makeComputePipelineStateViaDescriptor(function: batchDesc)
     }
 
     // MARK: - Warm Up

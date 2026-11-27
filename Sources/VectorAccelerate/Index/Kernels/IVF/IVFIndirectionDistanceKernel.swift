@@ -98,7 +98,7 @@ public final class IVFIndirectionDistanceKernel: @unchecked Sendable, Metal4Kern
         }
 
         let device = context.device.rawDevice
-        self.pipeline = try await device.makeComputePipelineState(function: function)
+        self.pipeline = try await device.makeComputePipelineStateViaDescriptor(function: function)
     }
 
     public func warmUp() async throws {

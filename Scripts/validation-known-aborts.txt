@@ -9,6 +9,8 @@
 #
 # computeBasicStatistics keeps `threadgroup StatsAggregate sharedStats[1024]`, 28,672 bytes of static
 # threadgroup memory. Shader validation doubles that, past the device's limit. Not an unbound buffer.
+# The limit is checked by the API layer: under `shader` alone these ten pass, so they are listed for
+# `both` only.
 # See docs/stability/METAL-VALIDATION-CONTRACT.md.
 both | KernelConsumerTests/testStatisticsComputation | ABORT | computeBasicStatistics): total used threadgroupMemoryLength
 both | LatentReductionGeometryTests/testBasicStatisticsKernelAcrossThreadgroupWidths | ABORT | computeBasicStatistics): total used threadgroupMemoryLength

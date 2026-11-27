@@ -148,7 +148,7 @@ public final class ParallelReductionKernel: @unchecked Sendable, Metal4Kernel {
         }
 
         let device = context.device.rawDevice
-        self.reductionPipeline = try await device.makeComputePipelineState(function: reduceFunc)
+        self.reductionPipeline = try await device.makeComputePipelineStateViaDescriptor(function: reduceFunc)
 
         // Determine optimal threadgroup size (must be power of 2 and >= 32)
         let maxThreads = reductionPipeline.maxTotalThreadsPerThreadgroup

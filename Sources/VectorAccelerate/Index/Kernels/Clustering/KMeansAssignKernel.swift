@@ -48,7 +48,7 @@ public final class KMeansAssignKernel: @unchecked Sendable, Metal4Kernel {
             let library = try await context.shaderCompiler.getDefaultLibrary()
 
             if let function = library.makeFunction(name: "kmeans_assign_points") {
-                self.tiledAssignmentPipeline = try await context.device.rawDevice.makeComputePipelineState(function: function)
+                self.tiledAssignmentPipeline = try await context.device.rawDevice.makeComputePipelineStateViaDescriptor(function: function)
                 loadedOptimized = true
                 VectorLogDebug("Loaded high-performance tiled KMeans kernel", category: "KMeansAssign")
             }

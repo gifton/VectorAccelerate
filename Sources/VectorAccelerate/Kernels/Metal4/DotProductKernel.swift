@@ -181,12 +181,12 @@ public final class DotProductKernel: @unchecked Sendable, DimensionOptimizedKern
         }
 
         let device = context.device.rawDevice
-        self.pipelineGeneric = try await device.makeComputePipelineState(function: genericFunc)
-        self.pipelineGEMV = try await device.makeComputePipelineState(function: gemvFunc)
-        self.pipeline384 = try await device.makeComputePipelineState(function: func384)
-        self.pipeline512 = try await device.makeComputePipelineState(function: func512)
-        self.pipeline768 = try await device.makeComputePipelineState(function: func768)
-        self.pipeline1536 = try await device.makeComputePipelineState(function: func1536)
+        self.pipelineGeneric = try await device.makeComputePipelineStateViaDescriptor(function: genericFunc)
+        self.pipelineGEMV = try await device.makeComputePipelineStateViaDescriptor(function: gemvFunc)
+        self.pipeline384 = try await device.makeComputePipelineStateViaDescriptor(function: func384)
+        self.pipeline512 = try await device.makeComputePipelineStateViaDescriptor(function: func512)
+        self.pipeline768 = try await device.makeComputePipelineStateViaDescriptor(function: func768)
+        self.pipeline1536 = try await device.makeComputePipelineStateViaDescriptor(function: func1536)
     }
 
     // MARK: - Pipeline Selection

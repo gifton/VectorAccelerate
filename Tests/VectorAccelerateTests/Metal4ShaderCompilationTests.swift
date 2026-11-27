@@ -670,7 +670,7 @@ final class PipelineCacheTests: XCTestCase {
         await compiler.setDefaultLibrary(library)
 
         let function = try await compiler.makeFunction(name: "precached")
-        let pipeline = try await device.makeComputePipelineState(function: function)
+        let pipeline = try await device.makeComputePipelineStateViaDescriptor(function: function)
 
         let key = PipelineCacheKey(operation: "precached")
         await cache.preCache(key: key, pipeline: pipeline)

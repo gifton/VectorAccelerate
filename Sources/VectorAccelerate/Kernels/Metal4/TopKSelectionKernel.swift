@@ -212,7 +212,7 @@ public final class TopKSelectionKernel: @unchecked Sendable, Metal4Kernel, Fusib
         }
 
         let device = context.device.rawDevice
-        self.batchPipeline = try await device.makeComputePipelineState(function: batchFunc)
+        self.batchPipeline = try await device.makeComputePipelineStateViaDescriptor(function: batchFunc)
     }
 
     // MARK: - Warm Up

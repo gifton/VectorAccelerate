@@ -175,7 +175,7 @@ public final class MatrixMultiplyKernel: @unchecked Sendable, Metal4Kernel {
         }
 
         let device = context.device.rawDevice
-        self.genericPipeline = try await device.makeComputePipelineState(function: genericFunc)
+        self.genericPipeline = try await device.makeComputePipelineStateViaDescriptor(function: genericFunc)
 
     }
 

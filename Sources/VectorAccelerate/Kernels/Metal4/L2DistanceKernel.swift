@@ -29,7 +29,7 @@ public final class L2DistanceKernel: @unchecked Sendable, Metal4Kernel {
         guard let function = library.makeFunction(name: "l2_distance") else {
             throw VectorError.shaderNotFound(name: "VectorAccelerate: 'l2_distance' kernel not found.")
         }
-        self.pipelineState = try await device.makeComputePipelineState(function: function)
+        self.pipelineState = try await device.makeComputePipelineStateViaDescriptor(function: function)
     }
 
     /// Encode L2 distance computation into an existing encoder.

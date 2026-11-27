@@ -191,10 +191,10 @@ public final class HammingDistanceKernel: @unchecked Sendable, Metal4Kernel, Fus
         }
 
         let device = context.device.rawDevice
-        self.batchPipeline = try await device.makeComputePipelineState(function: batchFunc)
-        self.floatPipeline = try await device.makeComputePipelineState(function: floatFunc)
-        self.singlePipeline = try await device.makeComputePipelineState(function: singleFunc)
-        self.normalizedPipeline = try await device.makeComputePipelineState(function: normalizedFunc)
+        self.batchPipeline = try await device.makeComputePipelineStateViaDescriptor(function: batchFunc)
+        self.floatPipeline = try await device.makeComputePipelineStateViaDescriptor(function: floatFunc)
+        self.singlePipeline = try await device.makeComputePipelineStateViaDescriptor(function: singleFunc)
+        self.normalizedPipeline = try await device.makeComputePipelineStateViaDescriptor(function: normalizedFunc)
     }
 
     // MARK: - Warm Up

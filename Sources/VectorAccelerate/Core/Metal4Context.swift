@@ -583,7 +583,7 @@ public actor Metal4Context: AccelerationProvider {
             throw VectorError.shaderNotFound(name: functionName)
         }
 
-        let pipelineState = try await device.makeComputePipelineState(function: function)
+        let pipelineState = try await device.makeComputePipelineStateViaDescriptor(function: function)
         memoryPipelineCache[cacheKey] = pipelineState
 
         return pipelineState
@@ -608,7 +608,7 @@ public actor Metal4Context: AccelerationProvider {
             throw VectorError.shaderNotFound(name: functionName)
         }
 
-        let pipelineState = try await device.makeComputePipelineState(function: function)
+        let pipelineState = try await device.makeComputePipelineStateViaDescriptor(function: function)
         memoryPipelineCache[functionName] = pipelineState
 
         return pipelineState

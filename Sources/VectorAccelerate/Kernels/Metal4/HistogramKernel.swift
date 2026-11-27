@@ -269,9 +269,9 @@ public final class HistogramKernel: @unchecked Sendable, Metal4Kernel {
         }
 
         let device = context.device.rawDevice
-        self.uniformPipeline = try await device.makeComputePipelineState(function: uniformFunc)
-        self.adaptivePipeline = try await device.makeComputePipelineState(function: adaptiveFunc)
-        self.logarithmicPipeline = try await device.makeComputePipelineState(function: logFunc)
+        self.uniformPipeline = try await device.makeComputePipelineStateViaDescriptor(function: uniformFunc)
+        self.adaptivePipeline = try await device.makeComputePipelineStateViaDescriptor(function: adaptiveFunc)
+        self.logarithmicPipeline = try await device.makeComputePipelineStateViaDescriptor(function: logFunc)
 
         // Validate hardware support
         if uniformPipeline.maxTotalThreadsPerThreadgroup < 256 {

@@ -10,8 +10,11 @@ that runs the suite under them, and what is still known to fail.
 
 ## Status
 
-At the commit that adds this document the job exists and the rules are **not yet met**. The baseline
-below is what the job reports. Each later commit of the same work updates this section.
+The job exists and the rules are **not yet met**: the baseline below is what the job reports for the
+bindings. Each later commit of the same work updates this section.
+
+Met so far: every pipeline is built through an entry that survives shader validation on its own, and
+under `MTL_SHADER_VALIDATION=1` alone the whole suite passes (see the last section).
 
 ## What the layers do
 
@@ -120,7 +123,20 @@ with no VectorAccelerate code shows which entries are affected (three runs of th
 | `makeComputePipelineState(descriptor:options:)`: awaited, handler and synchronous | passes | passes |
 | `makeLibrary(source:options:)`: awaited and handler | passes | passes |
 
-This is a defect in Metal, not in this library. At `b3c19c1` the library uses the crashing entry for
-every pipeline it builds, so under that one setting any process that creates a `Metal4Context` dies
-before a kernel runs. What the suite does under shader validation alone has not been measured yet
-for that reason.
+This is a defect in Metal, not in this library. At `b3c19c1` the library used the crashing entry for
+every pipeline it built, so under that one setting any process that created a `Metal4Context` died
+before a kernel ran.
+
+The library now builds every pipeline through the descriptor entry
+(`MTLDevice.makeComputePipelineStateViaDescriptor`, in `Core/ComputePipelineFactory.swift`).
+`PipelineCreationScanTests` keeps the function-only spelling out of `Sources/`, and checks for every
+kernel of every shipped library that the two entries report the same `maxTotalThreadsPerThreadgroup`,
+`threadExecutionWidth` and `staticThreadgroupMemoryLength`. The probe is
+`Scripts/probes/shader-validation-pipeline-entry/probe.swift`; its header says how to build and run
+it. Run it again after an operating-system update before relying on the table.
+
+With the helper in place, the survey under `MTL_SHADER_VALIDATION=1` alone (native debug build,
+26 November 2026): 1,893 of 1,895 tests passed and 2 were skipped, as without a layer. Nothing aborted
+and the logs hold no shader-validation report. The ten `computeBasicStatistics` tests pass in this
+environment; the check that stops them belongs to the API layer, so they abort only when both layers
+are on, and the known-aborts list has entries for `both` only.

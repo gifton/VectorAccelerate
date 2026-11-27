@@ -262,8 +262,8 @@ public final class ElementwiseKernel: @unchecked Sendable, Metal4Kernel, Fusible
         }
 
         let device = context.device.rawDevice
-        self.pipelineOutOfPlace = try await device.makeComputePipelineState(function: outOfPlaceFunc)
-        self.pipelineInPlace = try await device.makeComputePipelineState(function: inPlaceFunc)
+        self.pipelineOutOfPlace = try await device.makeComputePipelineStateViaDescriptor(function: outOfPlaceFunc)
+        self.pipelineInPlace = try await device.makeComputePipelineStateViaDescriptor(function: inPlaceFunc)
     }
 
     // MARK: - Warm Up

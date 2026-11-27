@@ -78,7 +78,7 @@ public final class IVFListSearchKernel: @unchecked Sendable, Metal4Kernel {
         }
 
         let device = context.device.rawDevice
-        self.pipeline = try await device.makeComputePipelineState(function: function)
+        self.pipeline = try await device.makeComputePipelineStateViaDescriptor(function: function)
     }
 
     public func warmUp() async throws {

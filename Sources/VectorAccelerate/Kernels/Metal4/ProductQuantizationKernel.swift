@@ -234,11 +234,11 @@ public final class ProductQuantizationKernel: @unchecked Sendable, Metal4Kernel 
         }
 
         let device = context.device.rawDevice
-        self.assignmentPipeline = try await device.makeComputePipelineState(function: assignFunc)
-        self.updateAccumulatePipeline = try await device.makeComputePipelineState(function: updateAccFunc)
-        self.updateFinalizePipeline = try await device.makeComputePipelineState(function: updateFinFunc)
-        self.precomputeDistancePipeline = try await device.makeComputePipelineState(function: precompFunc)
-        self.computeDistancesPipeline = try await device.makeComputePipelineState(function: distFunc)
+        self.assignmentPipeline = try await device.makeComputePipelineStateViaDescriptor(function: assignFunc)
+        self.updateAccumulatePipeline = try await device.makeComputePipelineStateViaDescriptor(function: updateAccFunc)
+        self.updateFinalizePipeline = try await device.makeComputePipelineStateViaDescriptor(function: updateFinFunc)
+        self.precomputeDistancePipeline = try await device.makeComputePipelineStateViaDescriptor(function: precompFunc)
+        self.computeDistancesPipeline = try await device.makeComputePipelineStateViaDescriptor(function: distFunc)
     }
 
     // MARK: - Warm Up

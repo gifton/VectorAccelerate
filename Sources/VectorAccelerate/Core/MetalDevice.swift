@@ -343,19 +343,27 @@ public actor MetalDevice {
     // MARK: - Pipeline State Creation
     
     /// Create a compute pipeline state
+    ///
+    /// Built through the descriptor entry (`MTLDevice.makeComputePipelineStateViaDescriptor`), like every
+    /// pipeline in this library: Metal's function-only entry crashes under `MTL_SHADER_VALIDATION=1` alone.
+    ///
+    /// - Throws: `VectorError.pipelineCreationFailed` with Metal's description of the failure.
     @preconcurrency
     public func makeComputePipelineState(function: any MTLFunction) async throws -> any MTLComputePipelineState {
+        try await makeComputePipelineStateViaDescriptor(function: function)
+    }
+
+    /// The same under the name the raw device's helper has, so that no call in `Sources/` is spelled
+    /// `makeComputePipelineState(function:` (`PipelineCreationScanTests`, which cannot tell this wrapper's
+    /// callers from callers of Metal's own entry).
+    ///
+    /// - Throws: `VectorError.pipelineCreationFailed` with Metal's description of the failure.
+    func makeComputePipelineStateViaDescriptor(
+        function: any MTLFunction,
+        label: String? = nil
+    ) async throws -> any MTLComputePipelineState {
         do {
-            return try await withCheckedThrowingContinuation { continuation in
-                device.makeComputePipelineState(function: function) { state, error in
-                    if let state = state {
-                        continuation.resume(returning: state)
-                    } else {
-                        let error = error ?? VectorError.pipelineCreationFailed("Unknown error")
-                        continuation.resume(throwing: error)
-                    }
-                }
-            }
+            return try await device.makeComputePipelineStateViaDescriptor(function: function, label: label)
         } catch {
             throw VectorError.pipelineCreationFailed(error.localizedDescription)
         }

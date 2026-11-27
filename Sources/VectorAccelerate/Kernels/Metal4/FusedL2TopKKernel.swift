@@ -428,7 +428,7 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
         }
 
         let device = context.device.rawDevice
-        self.fusedPipeline = try await device.makeComputePipelineState(function: fusedFunc)
+        self.fusedPipeline = try await device.makeComputePipelineStateViaDescriptor(function: fusedFunc)
 
         // All-pairs L2 distance pipeline (used by two-pass fallback paths)
         guard let allPairsL2Func = library.makeFunction(name: "l2_distance_kernel") else {
@@ -436,7 +436,7 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
                 name: "All-pairs L2 distance kernel. Ensure L2Distance.metal is compiled."
             )
         }
-        self.allPairsL2Pipeline = try await device.makeComputePipelineState(function: allPairsL2Func)
+        self.allPairsL2Pipeline = try await device.makeComputePipelineStateViaDescriptor(function: allPairsL2Func)
 
         // Selection kernels of the two-pass and chunked routes
         self.topKSelectionKernel = try await TopKSelectionKernel(context: context)

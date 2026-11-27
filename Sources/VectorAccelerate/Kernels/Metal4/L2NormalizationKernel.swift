@@ -208,11 +208,11 @@ public final class L2NormalizationKernel: @unchecked Sendable, Metal4Kernel, Fus
         }
 
         let device = context.device.rawDevice
-        self.pipelineGeneral = try await device.makeComputePipelineState(function: generalFunc)
-        self.pipeline512 = try await device.makeComputePipelineState(function: func512)
-        self.pipeline768 = try await device.makeComputePipelineState(function: func768)
-        self.pipeline1536 = try await device.makeComputePipelineState(function: func1536)
-        self.pipelineInplace = try await device.makeComputePipelineState(function: inplaceFunc)
+        self.pipelineGeneral = try await device.makeComputePipelineStateViaDescriptor(function: generalFunc)
+        self.pipeline512 = try await device.makeComputePipelineStateViaDescriptor(function: func512)
+        self.pipeline768 = try await device.makeComputePipelineStateViaDescriptor(function: func768)
+        self.pipeline1536 = try await device.makeComputePipelineStateViaDescriptor(function: func1536)
+        self.pipelineInplace = try await device.makeComputePipelineStateViaDescriptor(function: inplaceFunc)
     }
 
     // MARK: - Pipeline Selection

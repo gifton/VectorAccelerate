@@ -188,30 +188,30 @@ public final class MutualReachabilityKernel: @unchecked Sendable, Metal4Kernel, 
 
         // Create core pipeline states
         let device = context.device.rawDevice
-        self.densePipeline = try await device.makeComputePipelineState(function: denseFunc)
-        self.sparsePipeline = try await device.makeComputePipelineState(function: sparseFunc)
+        self.densePipeline = try await device.makeComputePipelineStateViaDescriptor(function: denseFunc)
+        self.sparsePipeline = try await device.makeComputePipelineStateViaDescriptor(function: sparseFunc)
 
         // Load dimension-optimized kernels (optional - fall back to generic if unavailable)
         if let func384 = library.makeFunction(name: "mutual_reachability_384_kernel") {
-            self.pipeline384 = try? await device.makeComputePipelineState(function: func384)
+            self.pipeline384 = try? await device.makeComputePipelineStateViaDescriptor(function: func384)
         } else {
             self.pipeline384 = nil
         }
 
         if let func512 = library.makeFunction(name: "mutual_reachability_512_kernel") {
-            self.pipeline512 = try? await device.makeComputePipelineState(function: func512)
+            self.pipeline512 = try? await device.makeComputePipelineStateViaDescriptor(function: func512)
         } else {
             self.pipeline512 = nil
         }
 
         if let func768 = library.makeFunction(name: "mutual_reachability_768_kernel") {
-            self.pipeline768 = try? await device.makeComputePipelineState(function: func768)
+            self.pipeline768 = try? await device.makeComputePipelineStateViaDescriptor(function: func768)
         } else {
             self.pipeline768 = nil
         }
 
         if let func1536 = library.makeFunction(name: "mutual_reachability_1536_kernel") {
-            self.pipeline1536 = try? await device.makeComputePipelineState(function: func1536)
+            self.pipeline1536 = try? await device.makeComputePipelineStateViaDescriptor(function: func1536)
         } else {
             self.pipeline1536 = nil
         }

@@ -198,10 +198,10 @@ public final class ScalarQuantizationKernel: @unchecked Sendable, Metal4Kernel {
         }
 
         let device = context.device.rawDevice
-        self.quantizeInt8Pipeline = try await device.makeComputePipelineState(function: qInt8)
-        self.dequantizeInt8Pipeline = try await device.makeComputePipelineState(function: dqInt8)
-        self.quantizeInt4Pipeline = try await device.makeComputePipelineState(function: qInt4)
-        self.dequantizeInt4Pipeline = try await device.makeComputePipelineState(function: dqInt4)
+        self.quantizeInt8Pipeline = try await device.makeComputePipelineStateViaDescriptor(function: qInt8)
+        self.dequantizeInt8Pipeline = try await device.makeComputePipelineStateViaDescriptor(function: dqInt8)
+        self.quantizeInt4Pipeline = try await device.makeComputePipelineStateViaDescriptor(function: qInt4)
+        self.dequantizeInt4Pipeline = try await device.makeComputePipelineStateViaDescriptor(function: dqInt4)
     }
 
     // MARK: - Warm Up

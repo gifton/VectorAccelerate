@@ -277,10 +277,10 @@ public final class StatisticsKernel: @unchecked Sendable, Metal4Kernel {
         }
 
         let device = context.device.rawDevice
-        self.basicStatsPipeline = try await device.makeComputePipelineState(function: basicFunc)
-        self.momentsPipeline = try await device.makeComputePipelineState(function: momentsFunc)
-        self.quantilesPipeline = try await device.makeComputePipelineState(function: quantilesFunc)
-        self.correlationPipeline = try await device.makeComputePipelineState(function: correlationFunc)
+        self.basicStatsPipeline = try await device.makeComputePipelineStateViaDescriptor(function: basicFunc)
+        self.momentsPipeline = try await device.makeComputePipelineStateViaDescriptor(function: momentsFunc)
+        self.quantilesPipeline = try await device.makeComputePipelineStateViaDescriptor(function: quantilesFunc)
+        self.correlationPipeline = try await device.makeComputePipelineStateViaDescriptor(function: correlationFunc)
 
         // Validate hardware support
         let maxThreads = basicStatsPipeline.maxTotalThreadsPerThreadgroup

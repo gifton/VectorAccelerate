@@ -119,12 +119,12 @@ public final class BatchMaxKernel: @unchecked Sendable, Metal4Kernel, FusibleKer
         }
 
         let device = context.device.rawDevice
-        self.max3Pipeline = try await device.makeComputePipelineState(function: max3Func)
-        self.max3VectorizedPipeline = try await device.makeComputePipelineState(function: max3VecFunc)
-        self.max2Pipeline = try await device.makeComputePipelineState(function: max2Func)
-        self.max2VectorizedPipeline = try await device.makeComputePipelineState(function: max2VecFunc)
-        self.maxInplacePipeline = try await device.makeComputePipelineState(function: inplaceFunc)
-        self.max3InplacePipeline = try await device.makeComputePipelineState(function: inplace3Func)
+        self.max3Pipeline = try await device.makeComputePipelineStateViaDescriptor(function: max3Func)
+        self.max3VectorizedPipeline = try await device.makeComputePipelineStateViaDescriptor(function: max3VecFunc)
+        self.max2Pipeline = try await device.makeComputePipelineStateViaDescriptor(function: max2Func)
+        self.max2VectorizedPipeline = try await device.makeComputePipelineStateViaDescriptor(function: max2VecFunc)
+        self.maxInplacePipeline = try await device.makeComputePipelineStateViaDescriptor(function: inplaceFunc)
+        self.max3InplacePipeline = try await device.makeComputePipelineStateViaDescriptor(function: inplace3Func)
     }
 
     // MARK: - Warm Up

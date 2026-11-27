@@ -237,8 +237,8 @@ public final class MinkowskiDistanceKernel: @unchecked Sendable, Metal4Kernel, F
         }
 
         let device = context.device.rawDevice
-        self.pipeline = try await device.makeComputePipelineState(function: batchFunction)
-        self.stablePipeline = try await device.makeComputePipelineState(function: stableFunction)
+        self.pipeline = try await device.makeComputePipelineStateViaDescriptor(function: batchFunction)
+        self.stablePipeline = try await device.makeComputePipelineStateViaDescriptor(function: stableFunction)
     }
 
     // MARK: - Warm Up

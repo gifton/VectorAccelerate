@@ -245,8 +245,8 @@ public final class AttentionSimilarityKernel: @unchecked Sendable, Metal4Kernel 
         }
 
         let device = context.device.rawDevice
-        self.singleHeadPipeline = try await device.makeComputePipelineState(function: singleHeadFunc)
-        self.multiHeadPipeline = try await device.makeComputePipelineState(function: multiHeadFunc)
+        self.singleHeadPipeline = try await device.makeComputePipelineStateViaDescriptor(function: singleHeadFunc)
+        self.multiHeadPipeline = try await device.makeComputePipelineStateViaDescriptor(function: multiHeadFunc)
     }
 
     // MARK: - Warm Up

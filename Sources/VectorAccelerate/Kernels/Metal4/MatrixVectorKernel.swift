@@ -159,8 +159,8 @@ public final class MatrixVectorKernel: @unchecked Sendable, Metal4Kernel {
         }
 
         let device = context.device.rawDevice
-        self.simdPipeline = try await device.makeComputePipelineState(function: simdFunc)
-        self.basicPipeline = try await device.makeComputePipelineState(function: basicFunc)
+        self.simdPipeline = try await device.makeComputePipelineStateViaDescriptor(function: simdFunc)
+        self.basicPipeline = try await device.makeComputePipelineStateViaDescriptor(function: basicFunc)
 
     }
 

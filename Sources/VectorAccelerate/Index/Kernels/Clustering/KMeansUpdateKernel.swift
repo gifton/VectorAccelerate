@@ -48,8 +48,8 @@ public final class KMeansUpdateKernel: @unchecked Sendable, Metal4Kernel {
         }
         
         let device = context.device.rawDevice
-        self.accumulatePipelineState = try await device.makeComputePipelineState(function: accFunc)
-        self.normalizePipelineState = try await device.makeComputePipelineState(function: normFunc)
+        self.accumulatePipelineState = try await device.makeComputePipelineStateViaDescriptor(function: accFunc)
+        self.normalizePipelineState = try await device.makeComputePipelineStateViaDescriptor(function: normFunc)
     }
 
     // MARK: - Warm Up
