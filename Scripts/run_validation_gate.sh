@@ -46,6 +46,16 @@ while (( $# )); do
   esac
 done
 
+(( ${#BUILDS} && ${#ENVS} )) || { print -u2 "run_validation_gate: builds and environments must be nonempty"; exit 64; }
+for build in $BUILDS; do
+  case $build in sb-debug|sb-release|n-debug|n-release) ;; *) print -u2 "run_validation_gate: unknown build $build"; exit 64 ;; esac
+done
+for environment in $ENVS; do
+  case $environment in normal|api|shader|both) ;; *) print -u2 "run_validation_gate: unknown environment $environment"; exit 64 ;; esac
+done
+# Leg labels describe the actual process environment, even when invoked from a validated shell.
+unset MTL_DEBUG_LAYER MTL_SHADER_VALIDATION MTL_DEBUG_LAYER_ERROR_MODE
+
 ROOT=${SELF:h:h}
 cd "$ROOT" || exit 99
 mkdir -p "$OUT" || exit 99
@@ -125,6 +135,7 @@ leg() {
   fi
   local verdict=PASS
   [[ $code -eq 0 && -n $result ]] || verdict=FAIL
+  [[ $result == 'Executed 0 tests'* ]] && verdict=FAIL
   {
     print "exit: $code   wall: ${wall} s"
     print "result: ${result:-no summary line: the run did not finish}"

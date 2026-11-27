@@ -184,11 +184,15 @@ def main():
     log_dir = out / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
+    for key in ("MTL_DEBUG_LAYER", "MTL_SHADER_VALIDATION", "MTL_DEBUG_LAYER_ERROR_MODE"):
+        env.pop(key, None)
     for pair in args.env:
         key, _, value = pair.partition("=")
         env[key] = value
     known = load_known(args.expect, args.expect_env) if args.expect else None
     classes = load_tests(args.tests, args.only, known)
+    if not classes:
+        sys.exit("validation_survey: no tests selected")
     runner = find_runner()
 
     results = {}
