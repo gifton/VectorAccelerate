@@ -448,4 +448,94 @@ final class FusedL2TopKRoutePolicyTests: XCTestCase {
             }
         }
     }
+
+    // MARK: - The kernel's other allocations against the device's buffer limit
+    //
+    // The three tests below ask for a result buffer one query past what the device can hold, on three
+    // entries. Their buffers are one-float placeholders: each call has to refuse before it reads them, and
+    // nothing of that size is allocated.
+    //
+    // Where they bite. Like the test above, they pass without Metal API validation whether or not the
+    // length is checked: Metal returns nil for the over-length request and the kernel throws this same
+    // error. Under MTL_DEBUG_LAYER=1 the unchecked request aborts the process ("... must not exceed ..."),
+    // which is what these three did before `MTLDevice.makeBufferChecked` was put in.
+
+    /// The smallest query count whose `count × k` four-byte slots no longer fit in one buffer of `device`.
+    /// Skips where that count does not fit the kernel's 32-bit query count.
+    private func queryCountPastTheBufferLimit(k: Int, device: any MTLDevice) throws -> Int {
+        let count = device.maxBufferLength / (k * MemoryLayout<UInt32>.size) + 1
+        try XCTSkipIf(count > Int(UInt32.max), "this device's buffer limit is beyond a 32-bit query count at k \(k)")
+        XCTAssertGreaterThan(count * k * MemoryLayout<UInt32>.size, device.maxBufferLength)
+        return count
+    }
+
+    /// `execute` on the fused route. Its index buffer is the first thing it allocates.
+    func testFusedRouteThrowsWhenAResultBufferExceedsTheDeviceBufferLimit() async throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal unavailable") }
+        let context = try await Metal4Context()
+        let kernel = try await FusedL2TopKKernel(context: context)
+        let device = context.device.rawDevice
+        let placeholder = try KNNBuffers.filled(Float(0), count: 1, device: device)
+
+        let queryCount = try queryCountPastTheBufferLimit(k: 8, device: device)
+        let parameters = try FusedL2TopKParameters(numQueries: queryCount, numDataset: 8, dimension: 1, k: 8)
+        XCTAssertEqual(FusedL2TopKKernel.route(for: parameters), .fused)
+        do {
+            _ = try await kernel.execute(queries: placeholder, dataset: placeholder, parameters: parameters)
+            XCTFail("a result buffer above the device's buffer limit cannot be served")
+        } catch let error as VectorError {
+            XCTAssertEqual(error.kind, .allocationFailed, "\(error)")
+        }
+    }
+
+    /// `encode(into:)` with no distances buffer. Its scratch buffer is what it allocates.
+    ///
+    /// The command buffer is never committed, whatever `encode` does: a dispatch of this shape over the
+    /// placeholders would read and write far outside them. That `encode` refuses before it touches the
+    /// encoder is shown, with shapes that can be dispatched safely, by the refusal tests at the top of
+    /// this class.
+    func testEncodeThrowsWhenItsScratchExceedsTheDeviceBufferLimit() async throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal unavailable") }
+        let context = try await Metal4Context()
+        let kernel = try await FusedL2TopKKernel(context: context)
+        let device = context.device.rawDevice
+        let placeholder = try KNNBuffers.filled(Float(0), count: 1, device: device)
+        let indices = try KNNBuffers.filled(UInt32(0), count: 1, device: device)
+
+        let queryCount = try queryCountPastTheBufferLimit(k: 8, device: device)
+        let parameters = try FusedL2TopKParameters(numQueries: queryCount, numDataset: 8, dimension: 1, k: 8)
+        let commandBuffer = try XCTUnwrap(context.makeCommandBufferUnsafe())
+        let encoder = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
+        defer { encoder.endEncoding() }
+        do {
+            try kernel.encode(
+                into: encoder, queries: placeholder, dataset: placeholder,
+                outputIndices: indices, outputDistances: nil, parameters: parameters)
+            XCTFail("a scratch buffer above the device's buffer limit cannot be allocated")
+        } catch let error as VectorError {
+            XCTAssertEqual(error.kind, .allocationFailed, "\(error)")
+        }
+    }
+
+    /// `execute` on the chunked route that merges on the GPU. Its running top-k buffers are the first
+    /// things it allocates.
+    func testChunkedGPURouteThrowsWhenARunningBufferExceedsTheDeviceBufferLimit() async throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal unavailable") }
+        let context = try await Metal4Context()
+        let kernel = try await FusedL2TopKKernel(context: context)
+        let device = context.device.rawDevice
+        let placeholder = try KNNBuffers.filled(Float(0), count: 1, device: device)
+
+        for k in [9, 33] {
+            let queryCount = try queryCountPastTheBufferLimit(k: k, device: device)
+            let parameters = try FusedL2TopKParameters(numQueries: queryCount, numDataset: k, dimension: 1, k: k)
+            XCTAssertEqual(FusedL2TopKKernel.route(for: parameters), .chunkedGPUMerge, "k \(k)")
+            do {
+                _ = try await kernel.execute(queries: placeholder, dataset: placeholder, parameters: parameters)
+                XCTFail("k \(k): a running buffer above the device's buffer limit cannot be served")
+            } catch let error as VectorError {
+                XCTAssertEqual(error.kind, .allocationFailed, "k \(k): \(error)")
+            }
+        }
+    }
 }

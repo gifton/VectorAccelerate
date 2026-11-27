@@ -392,6 +392,22 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
     }
 
     /// `numQueries × numDataset × 4`, or nil when the product overflows `Int`.
+    /// Throws `VectorError.bufferAllocationFailed` unless a result buffer of `numQueries × k` four-byte
+    /// slots fits in one buffer of this device.
+    ///
+    /// Every `execute` route calls this before it allocates anything, so a shape whose results cannot be
+    /// held is refused before any other buffer, or any per-query array, exists. The product cannot
+    /// overflow `Int`: `FusedL2TopKParameters.init` bounds `numQueries` by `UInt32.max` and `k` by `maxK`.
+    /// Exercised, under `MTL_DEBUG_LAYER=1`, by the device-limit tests of `FusedL2TopKRoutePolicyTests`
+    /// for the fused route and the GPU-merge route. The CPU-merge route has no such test, because the
+    /// unchecked code would build one Swift array per query before it reached Metal.
+    private func checkResultBufferFits(numQueries: Int, k: Int) throws {
+        let bytes = numQueries * k * MemoryLayout<UInt32>.size
+        guard bytes <= context.device.rawDevice.maxBufferLength else {
+            throw VectorError.bufferAllocationFailed(size: bytes)
+        }
+    }
+
     private static func distanceMatrixBytes(numQueries: Int, numDataset: Int) -> Int? {
         let (pairs, pairsOverflow) = numQueries.multipliedReportingOverflow(by: numDataset)
         let (bytes, bytesOverflow) = pairs.multipliedReportingOverflow(by: MemoryLayout<Float>.size)
@@ -507,11 +523,8 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
         } else {
             // Never read back, so it need not be CPU-visible.
             let scratchBytes = Int(parameters.numQueries) * k * MemoryLayout<Float>.size
-            guard let scratch = context.device.rawDevice.makeBuffer(length: scratchBytes, options: .storageModePrivate) else {
-                throw VectorError.bufferAllocationFailed(size: scratchBytes)
-            }
-            scratch.label = "FusedL2TopK.distances.scratch"
-            distancesBinding = scratch
+            distancesBinding = try context.device.rawDevice.makeBufferChecked(
+                length: scratchBytes, options: .storageModePrivate, label: "FusedL2TopK.distances.scratch")
         }
 
         encoder.setComputePipelineState(fusedPipeline)
@@ -662,23 +675,12 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
         let flatQueries = queries.flatMap { $0 }
         let flatDataset = dataset.flatMap { $0 }
 
-        guard let queryBuffer = device.makeBuffer(
-            bytes: flatQueries,
-            length: flatQueries.count * MemoryLayout<Float>.size,
-            options: .storageModeShared
-        ) else {
-            throw VectorError.bufferAllocationFailed(size: flatQueries.count * MemoryLayout<Float>.size)
-        }
-        queryBuffer.label = "FusedL2TopK.queries"
-
-        guard let datasetBuffer = device.makeBuffer(
-            bytes: flatDataset,
-            length: flatDataset.count * MemoryLayout<Float>.size,
-            options: .storageModeShared
-        ) else {
-            throw VectorError.bufferAllocationFailed(size: flatDataset.count * MemoryLayout<Float>.size)
-        }
-        datasetBuffer.label = "FusedL2TopK.dataset"
+        let queryBuffer = try device.makeBufferChecked(
+            bytes: flatQueries, length: flatQueries.count * MemoryLayout<Float>.size,
+            options: .storageModeShared, label: "FusedL2TopK.queries")
+        let datasetBuffer = try device.makeBufferChecked(
+            bytes: flatDataset, length: flatDataset.count * MemoryLayout<Float>.size,
+            options: .storageModeShared, label: "FusedL2TopK.dataset")
 
         let parameters = try FusedL2TopKParameters(
             numQueries: queries.count,
@@ -806,11 +808,10 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
         let k = Int(parameters.k)
 
         // Allocate outputs
+        try checkResultBufferFits(numQueries: numQueries, k: k)
         let indicesSize = numQueries * k * MemoryLayout<UInt32>.size
-        guard let indicesBuffer = device.makeBuffer(length: indicesSize, options: .storageModeShared) else {
-            throw VectorError.bufferAllocationFailed(size: indicesSize)
-        }
-        indicesBuffer.label = "FusedL2TopK.indices"
+        let indicesBuffer = try device.makeBufferChecked(
+            length: indicesSize, options: .storageModeShared, label: "FusedL2TopK.indices")
 
         // The fused shader declares a distances buffer, so one is always bound, whether or not the
         // caller wants distances back: an unbound declared buffer aborts under Metal API validation
@@ -818,10 +819,8 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
         // MTL_DEBUG_LAYER=1). It is full size, numQueries × k, so the shader cannot write past it, and
         // this function holds it until the GPU work has finished.
         let distancesSize = numQueries * k * MemoryLayout<Float>.size
-        guard let distancesBuffer = device.makeBuffer(length: distancesSize, options: .storageModeShared) else {
-            throw VectorError.bufferAllocationFailed(size: distancesSize)
-        }
-        distancesBuffer.label = "FusedL2TopK.distances"
+        let distancesBuffer = try device.makeBufferChecked(
+            length: distancesSize, options: .storageModeShared, label: "FusedL2TopK.distances")
 
         try await context.executeAndWait { [self] _, encoder in
             try self.encode(
@@ -863,6 +862,9 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
         // clamping it here would return fewer neighbours as if they were the answer
         // (CapabilitySourceScanTests.testNoRequestIsClampedToACapabilityConstant).
 
+        // A shape whose results no buffer of this device can hold is refused before anything is allocated.
+        try checkResultBufferFits(numQueries: numQueries, k: k)
+
         // The full distance matrix is the one allocation here that grows with numQueries × numDataset.
         // Refuse a size that overflows Int, or that no buffer on this device can hold, before allocating
         // or encoding anything. The multiplication used to trap
@@ -873,27 +875,24 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
         // this guard that prevents that
         // (FusedL2TopKRoutePolicyTests.testUnchunkedRouteThrowsWhenTheDistanceMatrixExceedsTheDeviceBufferLimit,
         // which for that reason can only fail under MTL_DEBUG_LAYER=1).
-        // The other allocations in this file are not guarded this way yet: a shape or a guardrail large
-        // enough to ask for an over-length result or chunk buffer still aborts under validation.
+        // Every allocation in this file now goes through `MTLDevice.makeBufferChecked`, which makes the
+        // device-limit half of this check for each of them (`BufferAllocationScanTests` keeps it so). This
+        // guard stays for the half that helper cannot make: a byte count that does not fit in `Int`.
         guard let distancesSize = Self.distanceMatrixBytes(numQueries: numQueries, numDataset: numDataset),
               distancesSize <= device.maxBufferLength else {
             throw VectorError.bufferAllocationFailed(
                 size: Self.distanceMatrixBytes(numQueries: numQueries, numDataset: numDataset) ?? Int.max)
         }
-        guard let distanceMatrix = device.makeBuffer(length: distancesSize, options: .storageModeShared) else {
-            throw VectorError.bufferAllocationFailed(size: distancesSize)
-        }
-        distanceMatrix.label = "FusedL2TopK.fallback.distances"
+        let distanceMatrix = try device.makeBufferChecked(
+            length: distancesSize, options: .storageModeShared, label: "FusedL2TopK.fallback.distances")
 
         // Allocate top-k outputs
         let outIndicesSize = numQueries * k * MemoryLayout<UInt32>.size
         let outValuesSize = numQueries * k * MemoryLayout<Float>.size
-        guard let outIndices = device.makeBuffer(length: outIndicesSize, options: .storageModeShared),
-              let outValues = device.makeBuffer(length: outValuesSize, options: .storageModeShared) else {
-            throw VectorError.bufferAllocationFailed(size: outIndicesSize + outValuesSize)
-        }
-        outIndices.label = "FusedL2TopK.fallback.indices"
-        outValues.label = "FusedL2TopK.fallback.values"
+        let outIndices = try device.makeBufferChecked(
+            length: outIndicesSize, options: .storageModeShared, label: "FusedL2TopK.fallback.indices")
+        let outValues = try device.makeBufferChecked(
+            length: outValuesSize, options: .storageModeShared, label: "FusedL2TopK.fallback.values")
 
         try await context.executeAndWait { [self] _, encoder in
             // 1) Distance matrix
@@ -971,6 +970,10 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
     ) async throws -> Metal4FusedL2TopKResult {
         let device = context.device.rawDevice
 
+        // A shape whose results no buffer of this device can hold is refused here, before the running
+        // buffers of the GPU merge and before the per-query arrays of the CPU merge are built.
+        try checkResultBufferFits(numQueries: numQueries, k: k)
+
         // Compute chunk size from guardrail: Q * chunkSize * sizeof(Float) <= maxDistanceMatrixBytes
         let bytesPerCandidate = max(1, numQueries * MemoryLayout<Float>.size)
         let maxCandidatesPerChunk = max(1, maxDistanceMatrixBytes / bytesPerCandidate)
@@ -987,16 +990,14 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
             let runningIdxBytes = numQueries * k * MemoryLayout<UInt32>.size
             let runningDistBytes = numQueries * k * MemoryLayout<Float>.size
 
-            guard let indicesA = device.makeBuffer(length: runningIdxBytes, options: .storageModeShared),
-                  let distancesA = device.makeBuffer(length: runningDistBytes, options: .storageModeShared),
-                  let indicesB = device.makeBuffer(length: runningIdxBytes, options: .storageModeShared),
-                  let distancesB = device.makeBuffer(length: runningDistBytes, options: .storageModeShared) else {
-                throw VectorError.bufferAllocationFailed(size: runningIdxBytes + runningDistBytes)
-            }
-            indicesA.label = "FusedL2TopK.chunked.running.indices[A]"
-            distancesA.label = "FusedL2TopK.chunked.running.distances[A]"
-            indicesB.label = "FusedL2TopK.chunked.running.indices[B]"
-            distancesB.label = "FusedL2TopK.chunked.running.distances[B]"
+            let indicesA = try device.makeBufferChecked(
+                length: runningIdxBytes, options: .storageModeShared, label: "FusedL2TopK.chunked.running.indices[A]")
+            let distancesA = try device.makeBufferChecked(
+                length: runningDistBytes, options: .storageModeShared, label: "FusedL2TopK.chunked.running.distances[A]")
+            let indicesB = try device.makeBufferChecked(
+                length: runningIdxBytes, options: .storageModeShared, label: "FusedL2TopK.chunked.running.indices[B]")
+            let distancesB = try device.makeBufferChecked(
+                length: runningDistBytes, options: .storageModeShared, label: "FusedL2TopK.chunked.running.distances[B]")
 
             // Initialize running buffers to sentinel/+infinity so the first merge works
             let initCount = numQueries * k
@@ -1023,20 +1024,17 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
 
                 // Per-chunk distance matrix
                 let distanceBytes = numQueries * thisChunkSize * MemoryLayout<Float>.size
-                guard let distanceMatrix = device.makeBuffer(length: distanceBytes, options: .storageModeShared) else {
-                    throw VectorError.bufferAllocationFailed(size: distanceBytes)
-                }
-                distanceMatrix.label = "FusedL2TopK.chunked.distances[\(chunkStart)..<\(chunkStart + thisChunkSize)]"
+                let distanceMatrix = try device.makeBufferChecked(
+                    length: distanceBytes, options: .storageModeShared,
+                    label: "FusedL2TopK.chunked.distances[\(chunkStart)..<\(chunkStart + thisChunkSize)]")
 
                 // Per-chunk top-k outputs (chunk-local indices)
                 let outIndicesBytes = numQueries * chunkK * MemoryLayout<UInt32>.size
                 let outValuesBytes = numQueries * chunkK * MemoryLayout<Float>.size
-                guard let chunkIndices = device.makeBuffer(length: outIndicesBytes, options: .storageModeShared),
-                      let chunkValues = device.makeBuffer(length: outValuesBytes, options: .storageModeShared) else {
-                    throw VectorError.bufferAllocationFailed(size: outIndicesBytes + outValuesBytes)
-                }
-                chunkIndices.label = "FusedL2TopK.chunked.chunkIndices"
-                chunkValues.label = "FusedL2TopK.chunked.chunkValues"
+                let chunkIndices = try device.makeBufferChecked(
+                    length: outIndicesBytes, options: .storageModeShared, label: "FusedL2TopK.chunked.chunkIndices")
+                let chunkValues = try device.makeBufferChecked(
+                    length: outValuesBytes, options: .storageModeShared, label: "FusedL2TopK.chunked.chunkValues")
 
                 let databaseOffsetBytes = chunkStart * dimension * MemoryLayout<Float>.size
                 let mergeParams = TopKMergeParameters(
@@ -1145,20 +1143,17 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
 
             // Per-chunk distance matrix
             let distanceBytes = numQueries * thisChunkSize * MemoryLayout<Float>.size
-            guard let distanceMatrix = device.makeBuffer(length: distanceBytes, options: .storageModeShared) else {
-                throw VectorError.bufferAllocationFailed(size: distanceBytes)
-            }
-            distanceMatrix.label = "FusedL2TopK.chunked.distances[\(chunkStart)..<\(chunkStart + thisChunkSize)]"
+            let distanceMatrix = try device.makeBufferChecked(
+                length: distanceBytes, options: .storageModeShared,
+                label: "FusedL2TopK.chunked.distances[\(chunkStart)..<\(chunkStart + thisChunkSize)]")
 
             // Per-chunk top-k outputs
             let outIndicesBytes = numQueries * chunkK * MemoryLayout<UInt32>.size
             let outValuesBytes = numQueries * chunkK * MemoryLayout<Float>.size
-            guard let outIndices = device.makeBuffer(length: outIndicesBytes, options: .storageModeShared),
-                  let outValues = device.makeBuffer(length: outValuesBytes, options: .storageModeShared) else {
-                throw VectorError.bufferAllocationFailed(size: outIndicesBytes + outValuesBytes)
-            }
-            outIndices.label = "FusedL2TopK.chunked.indices"
-            outValues.label = "FusedL2TopK.chunked.values"
+            let outIndices = try device.makeBufferChecked(
+                length: outIndicesBytes, options: .storageModeShared, label: "FusedL2TopK.chunked.indices")
+            let outValues = try device.makeBufferChecked(
+                length: outValuesBytes, options: .storageModeShared, label: "FusedL2TopK.chunked.values")
 
             let databaseOffsetBytes = chunkStart * dimension * MemoryLayout<Float>.size
 
@@ -1246,19 +1241,14 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
 
         // Materialize final outputs
         let finalIndicesBytes = numQueries * k * MemoryLayout<UInt32>.size
-        guard let finalIndices = device.makeBuffer(length: finalIndicesBytes, options: .storageModeShared) else {
-            throw VectorError.bufferAllocationFailed(size: finalIndicesBytes)
-        }
-        finalIndices.label = "FusedL2TopK.chunked.final.indices"
+        let finalIndices = try device.makeBufferChecked(
+            length: finalIndicesBytes, options: .storageModeShared, label: "FusedL2TopK.chunked.final.indices")
 
         let finalDistances: (any MTLBuffer)?
         if config.includeDistances {
             let finalDistancesBytes = numQueries * k * MemoryLayout<Float>.size
-            guard let buf = device.makeBuffer(length: finalDistancesBytes, options: .storageModeShared) else {
-                throw VectorError.bufferAllocationFailed(size: finalDistancesBytes)
-            }
-            buf.label = "FusedL2TopK.chunked.final.distances"
-            finalDistances = buf
+            finalDistances = try device.makeBufferChecked(
+                length: finalDistancesBytes, options: .storageModeShared, label: "FusedL2TopK.chunked.final.distances")
         } else {
             finalDistances = nil
         }
@@ -1362,10 +1352,7 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
         let totalCount = vectors.count * dimension
         let byteSize = totalCount * MemoryLayout<Float>.size
 
-        guard let buffer = device.makeBuffer(length: byteSize, options: .storageModeShared) else {
-            throw VectorError.bufferAllocationFailed(size: byteSize)
-        }
-        buffer.label = label
+        let buffer = try device.makeBufferChecked(length: byteSize, options: .storageModeShared, label: label)
 
         let destination = buffer.contents().bindMemory(to: Float.self, capacity: totalCount)
         for (i, vector) in vectors.enumerated() {
