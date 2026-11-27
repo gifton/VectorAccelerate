@@ -376,6 +376,9 @@ public actor Metal4Context: AccelerationProvider {
         // In Metal 4: commandQueue.commit([commandBuffer])
         if Self.auditTraceGPUSubmits { print("[VA_AUDIT] gpu-submit") }
         await commandBuffer.commitAndWait()
+        if let error = commandBuffer.error {
+            throw VectorError.computeFailed(reason: error.localizedDescription)
+        }
 
         if configuration.enableProfiling {
             let elapsed = ContinuousClock.now - profilingStart
