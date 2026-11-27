@@ -445,9 +445,8 @@ public actor Metal4Context: AccelerationProvider {
         if Self.auditTraceGPUSubmits { print("[VA_AUDIT] gpu-submit") }
         commandBuffer.commit()
 
-        // Check for cancellation before waiting
-        try Task.checkCancellation()
-
+        // Once submitted, retain caller-owned resources until GPU completion even if cancelled.
+        // ContextSubmissionTests.testCancellationAfterCommitWaitsForGPUCompletion gates that boundary.
         // Wait for completion using shared event
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             completionEvent.notify(MTLSharedEventListener(dispatchQueue: .global()), atValue: targetValue) { _, _ in
@@ -476,6 +475,7 @@ public actor Metal4Context: AccelerationProvider {
         if let error = commandBuffer.error {
             throw VectorError.computeFailed(reason: error.localizedDescription)
         }
+        try Task.checkCancellation()
     }
 
     /// Execute a blit operation and wait for GPU completion
@@ -525,8 +525,8 @@ public actor Metal4Context: AccelerationProvider {
         if Self.auditTraceGPUSubmits { print("[VA_AUDIT] gpu-submit") }
         commandBuffer.commit()
 
-        try Task.checkCancellation()
-
+        // Cancellation must not release pooled caller resources before this submitted blit finishes.
+        // ContextSubmissionTests.testCancellationAfterCommitWaitsForGPUCompletion covers both entries.
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             completionEvent.notify(MTLSharedEventListener(dispatchQueue: .global()), atValue: targetValue) { _, _ in
                 continuation.resume()
@@ -545,6 +545,7 @@ public actor Metal4Context: AccelerationProvider {
         if let error = commandBuffer.error {
             throw VectorError.computeFailed(reason: error.localizedDescription)
         }
+        try Task.checkCancellation()
     }
 
     // MARK: - Buffer Management

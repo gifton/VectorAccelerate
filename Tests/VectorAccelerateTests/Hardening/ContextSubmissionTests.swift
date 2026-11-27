@@ -130,6 +130,61 @@ final class ContextSubmissionTests: XCTestCase {
         }
     }
 
+    /// A submitted operation must keep its caller alive until GPU completion, even after cancellation.
+    func testCancellationAfterCommitWaitsForGPUCompletion() async throws {
+        guard ProcessInfo.processInfo.environment["VA_CHILD_ROLE"] == "cancel-after-commit" else {
+            let result = try XCTUnwrap(ChildTestRun.run(
+                selectors: ["ContextSubmissionTests/testCancellationAfterCommitWaitsForGPUCompletion"],
+                environment: ["VA_CHILD_ROLE": "cancel-after-commit"], timeout: 30))
+            XCTAssertTrue(result.finished, result.output)
+            XCTAssertEqual(result.exitStatus, 0, result.output)
+            return
+        }
+        try await ShippedKernelContexts.forEach { context, library in
+            for blit in [false, true] {
+                let event = try XCTUnwrap(context.device.rawDevice.makeSharedEvent())
+                defer { event.signaledValue = 1 }
+                let blocker = try XCTUnwrap(context.makeCommandBufferUnsafe())
+                blocker.encodeWaitForEvent(event, value: 1)
+                blocker.commit()
+                let finished = CompletionFlag()
+                let (entered, signal) = AsyncStream<Void>.makeStream()
+                let work = Task {
+                    do {
+                        if blit {
+                            try await context.executeBlitAndWait { _, _ in
+                                signal.yield(())
+                                withUnsafeCurrentTask { $0?.cancel() }
+                            }
+                        } else {
+                            try await context.executeAndWait { _, _ in
+                                signal.yield(())
+                                withUnsafeCurrentTask { $0?.cancel() }
+                            }
+                        }
+                    } catch is CancellationError { }
+                    catch { XCTFail("Unexpected error: \(error)") }
+                    finished.set()
+                }
+                for await _ in entered { break }
+                // The event prevents GPU completion, independent of the time the submission takes.
+                try await Task.sleep(for: .milliseconds(50))
+                XCTAssertFalse(finished.get(), "\(library), blit=\(blit): caller returned before GPU release")
+                event.signaledValue = 1
+                await work.value
+                try await context.executeAndWait { _, _ in }
+                XCTAssertTrue(finished.get())
+            }
+        }
+    }
+
+    private final class CompletionFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+        func set() { lock.lock(); value = true; lock.unlock() }
+        func get() -> Bool { lock.lock(); defer { lock.unlock() }; return value }
+    }
+
     private static func successfulSubmissions(_ context: Metal4Context) async throws {
         try await withThrowingTaskGroup(of: Void.self) { group in
             for _ in 0..<256 { group.addTask { try await context.executeAndWait { _, _ in } } }
