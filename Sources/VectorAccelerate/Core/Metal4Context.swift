@@ -300,10 +300,11 @@ public actor Metal4Context: AccelerationProvider {
 
     // MARK: - Command Buffer Creation
 
-    /// Create a new command buffer from device
+    /// Create a command buffer from the context's queue.
     ///
-    /// In Metal 4, command buffers are created from the device, not the queue.
-    /// This allows for better command buffer reuse and parallel encoding.
+    /// Caller contract: commit or release it before awaiting this context again. Otherwise callers can
+    /// hold every queue slot while waiting for the actor that is blocked creating the next buffer.
+    /// Prefer `execute` or `executeAndWait` for context-owned submission.
     public func makeCommandBuffer() -> (any MTLCommandBuffer)? {
         // In Metal 4: device.makeCommandBuffer() as? MTL4CommandBuffer
         commandQueue.makeCommandBuffer()
@@ -313,6 +314,8 @@ public actor Metal4Context: AccelerationProvider {
     ///
     /// Use this when you need to create command buffers from non-actor code.
     /// Note: The commandQueue access is safe because it's immutable after init.
+    /// Caller contract: commit or release the buffer before awaiting this context again; see
+    /// `makeCommandBuffer()` and `docs/stability/COMMAND-BUFFER-SUBMISSION-CONTRACT.md`.
     public nonisolated func makeCommandBufferUnsafe() -> (any MTLCommandBuffer)? {
         let queue = self.commandQueue
         return queue.makeCommandBuffer()
@@ -327,14 +330,15 @@ public actor Metal4Context: AccelerationProvider {
 
     /// Execute a compute operation
     ///
-    /// Creates a new command buffer, executes the operation, and commits.
-    /// The operation is submitted asynchronously - use `executeAndWait()` if
-    /// you need to wait for completion.
+    /// Creates a command buffer, encodes synchronously, submits, and waits for GPU completion.
+    /// The closure cannot suspend while holding an uncommitted queue slot. This is exercised by
+    /// `ContextSubmissionTests.testAContextServesMoreOperationsThanItsQueueHolds`.
+    /// The context owns the encoder's endEncoding and the command buffer's commit.
     ///
     /// - Parameter operation: Closure receiving command buffer and encoder
     /// - Returns: Result from the operation
     public func execute<T: Sendable>(
-        _ operation: @Sendable (any MTLCommandBuffer, any MTLComputeCommandEncoder) async throws -> T
+        _ operation: @Sendable (any MTLCommandBuffer, any MTLComputeCommandEncoder) throws -> T
     ) async throws -> T {
         // Check for cancellation
         try Task.checkCancellation()
@@ -360,7 +364,7 @@ public actor Metal4Context: AccelerationProvider {
         // never committed.
         let result: T
         do {
-            result = try await operation(commandBuffer, encoder)
+            result = try operation(commandBuffer, encoder)
         } catch {
             encoder.endEncoding()
             throw error
@@ -386,10 +390,13 @@ public actor Metal4Context: AccelerationProvider {
     ///
     /// Creates a command buffer, executes the operation, commits, and waits
     /// for GPU completion using MTLSharedEvent.
+    /// Encoding is synchronous on this actor: the closure cannot suspend before commit
+    /// (`ContextSubmissionTests.testAContextServesMoreOperationsThanItsQueueHolds`).
+    /// The context owns the encoder's endEncoding and the command buffer's commit.
     ///
     /// - Parameter operation: Closure receiving command buffer and encoder
     public func executeAndWait(
-        _ operation: @Sendable (any MTLCommandBuffer, any MTLComputeCommandEncoder) async throws -> Void
+        _ operation: @Sendable (any MTLCommandBuffer, any MTLComputeCommandEncoder) throws -> Void
     ) async throws {
         // Check for cancellation
         try Task.checkCancellation()
@@ -414,7 +421,7 @@ public actor Metal4Context: AccelerationProvider {
         // testThrowingEncodeClosurePropagatesWithoutCrash). The command buffer is simply
         // never committed.
         do {
-            try await operation(commandBuffer, encoder)
+            try operation(commandBuffer, encoder)
         } catch {
             encoder.endEncoding()
             throw error

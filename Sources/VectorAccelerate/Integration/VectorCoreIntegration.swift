@@ -55,6 +55,7 @@ public actor AcceleratedVectorOperations: VectorOperationsProvider {
 
         // Get pipeline using Metal 4 shader compiler
         let pipeline = try await context.getPipeline(functionName: "vectorAdd")
+        let (threadsPerGroup, threadgroups) = await context.calculateThreadGroups(for: a.count)
 
         // Execute
         try await context.executeAndWait { commandBuffer, encoder in
@@ -66,7 +67,6 @@ public actor AcceleratedVectorOperations: VectorOperationsProvider {
             var dim = UInt32(a.count)
             encoder.setBytes(&dim, length: MemoryLayout<UInt32>.size, index: 3)
 
-            let (threadsPerGroup, threadgroups) = await context.calculateThreadGroups(for: a.count)
             encoder.dispatchThreadgroups(threadgroups, threadsPerThreadgroup: threadsPerGroup)
         }
 
@@ -85,6 +85,7 @@ public actor AcceleratedVectorOperations: VectorOperationsProvider {
 
         // Get pipeline
         let pipeline = try await context.getPipeline(functionName: "vectorMultiply")
+        let (threadsPerGroup, threadgroups) = await context.calculateThreadGroups(for: a.count)
 
         // Execute
         try await context.executeAndWait { commandBuffer, encoder in
@@ -96,7 +97,6 @@ public actor AcceleratedVectorOperations: VectorOperationsProvider {
             var dim = UInt32(a.count)
             encoder.setBytes(&dim, length: MemoryLayout<UInt32>.size, index: 3)
 
-            let (threadsPerGroup, threadgroups) = await context.calculateThreadGroups(for: a.count)
             encoder.dispatchThreadgroups(threadgroups, threadsPerThreadgroup: threadsPerGroup)
         }
 
