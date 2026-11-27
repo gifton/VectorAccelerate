@@ -916,7 +916,7 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
                 // pick batch_select_k_nearest_* for k above 32; this kernel sends those k to
                 // TopKSelectionKernel instead, so none of its routes dispatches that pair
                 // (CapabilitySourceScanTests.testFusedKernelSelectsThroughEncodeWarpOnly).
-                self.warpSelectionKernel.encodeWarp(
+                try self.warpSelectionKernel.encodeWarp(
                     into: encoder,
                     distances: distanceMatrix,
                     outputIndices: outIndices,
@@ -1068,7 +1068,7 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
                     // 2) Top-k within this chunk
                     switch selectionKind {
                     case .warp:
-                        self.warpSelectionKernel.encodeWarp(
+                        try self.warpSelectionKernel.encodeWarp(
                             into: encoder,
                             distances: distanceMatrix,
                             outputIndices: chunkIndices,
@@ -1175,7 +1175,7 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
                 // 2) Top-k within this chunk
                 switch selectionKind {
                 case .warp:
-                    self.warpSelectionKernel.encodeWarp(
+                    try self.warpSelectionKernel.encodeWarp(
                         into: encoder,
                         distances: distanceMatrix,
                         outputIndices: outIndices,

@@ -60,6 +60,11 @@ final class OptionalBufferArgumentTests: XCTestCase {
             ("testParallelReductionWithoutIndexBuffers", .through("reduce(_:operation:)")),
         "ParallelReductionKernel.swift: blitToShared(indexBuffer)":
             ("testParallelReductionWithoutIndexBuffers", .through("reduce(_:operation:)")),
+        "WarpOptimizedSelectionKernel.swift: encodeWarp(outputValues)": ("testSelectionWithoutValues", .passesNil),
+        "WarpOptimizedSelectionKernel.swift: encodeBatch(outputValues)": ("testSelectionWithoutValues", .passesNil),
+        "WarpOptimizedSelectionKernel.swift: encode(outputValues)": ("testSelectionWithoutValues", .passesNil),
+        "WarpOptimizedSelectionKernel.swift: valuesBinding(outputValues)":
+            ("testSelectionWithoutValues", .through("encodeWarp(into:distances:outputIndices:outputValues:queryCount:candidateCount:k:mode:)")),
         "ScalarQuantizationKernel.swift: channelBindings(scales)":
             ("testScalarQuantizationWithoutPerChannelBuffers", .through("encodeQuantize(into:input:output:scales:zeroPoints:parameters:)")),
         "ScalarQuantizationKernel.swift: channelBindings(zeroPoints)":
@@ -564,6 +569,107 @@ final class OptionalBufferArgumentTests: XCTestCase {
             XCTAssertEqual(self.floats(rawOutValue, 1), [1], "\(library): direct dispatch, value")
             XCTAssertEqual(KNNBuffers.read(rawOutIndex, as: UInt32.self, count: 1), [20],
                            "\(library): direct dispatch with zero padding and both index buffers")
+        }
+    }
+
+    // MARK: - Warp and batch selection
+
+    /// `WarpOptimizedSelectionKernel` with no values buffer: `execute` and `executeBatch` with
+    /// `includeValues: false`, and the three raw entries with `outputValues: nil`. Each allocates a scratch
+    /// buffer of the full output size and binds it, so the shaders write values somewhere and need no flag.
+    ///
+    /// The input is the exact distance matrix of an integer fixture with ties and duplicates, so the
+    /// selected indices can be compared with the reference bit for bit.
+    func testSelectionWithoutValues() async throws {
+        try await ShippedKernelContexts.forEach { context, library in
+            let kernel = try await WarpOptimizedSelectionKernel(context: context)
+            let device = context.device.rawDevice
+            let queryCount = 5, candidateCount = 150
+            let rows = KNNReference.exactSortedRows(.exactIntegers(
+                queryCount: queryCount, datasetCount: candidateCount, dimension: 64, selfJoin: false, seed: 31))
+            // The matrix the reference rows were sorted from, [query][candidate].
+            var matrix = [[Float]](repeating: [Float](repeating: 0, count: candidateCount), count: queryCount)
+            for (query, row) in rows.enumerated() {
+                for entry in row { matrix[query][Int(entry.index)] = entry.distance }
+            }
+            let distances = try KNNBuffers.make(matrix, device: device)
+            func expected(_ k: Int) -> [UInt32] { KNNReference.flatTopK(rows, k: k).indices }
+            let indicesOnly = Metal4WarpSelectionConfig(mode: .ascending, includeValues: false)
+
+            // execute and executeBatch, with no values wanted
+            for k in [8, 32] {
+                let result = try await kernel.execute(
+                    distances: distances, queryCount: queryCount, candidateCount: candidateCount, k: k, config: indicesOnly)
+                XCTAssertNil(result.values, "\(library), execute, k \(k): no values were asked for")
+                KNNAssert.same(KNNBuffers.read(result.indices, as: UInt32.self, count: queryCount * k), expected(k),
+                               k: k, "\(library), execute, k \(k)")
+            }
+            for k in [33, 128] {
+                let result = try await kernel.executeBatch(
+                    distances: distances, batchSize: 1, queryCount: queryCount, candidateCount: candidateCount, k: k,
+                    config: indicesOnly)
+                XCTAssertNil(result.values, "\(library), executeBatch, k \(k): no values were asked for")
+                KNNAssert.same(KNNBuffers.read(result.indices, as: UInt32.self, count: queryCount * k), expected(k),
+                               k: k, "\(library), executeBatch, k \(k)")
+            }
+
+            // The three raw entries on a caller's encoder, with two canary rows after the indices.
+            for (entry, k) in [("encodeWarp", 8), ("encodeBatch", 33), ("encode", 8), ("encode", 33)] {
+                let slots = queryCount * k
+                let indices = try KNNBuffers.filled(UInt32(0xDEAD_BEEF), count: slots + 2 * k, device: device)
+                try await context.executeAndWait { _, encoder in
+                    switch entry {
+                    case "encodeWarp":
+                        try kernel.encodeWarp(
+                            into: encoder, distances: distances, outputIndices: indices, outputValues: nil,
+                            queryCount: queryCount, candidateCount: candidateCount, k: k)
+                    case "encodeBatch":
+                        try kernel.encodeBatch(
+                            into: encoder, distances: distances, outputIndices: indices, outputValues: nil,
+                            batchSize: 1, queryCount: queryCount, candidateCount: candidateCount, k: k)
+                    default:
+                        try kernel.encode(
+                            into: encoder, distances: distances, outputIndices: indices, outputValues: nil,
+                            queryCount: queryCount, candidateCount: candidateCount, k: k)
+                    }
+                }
+                let read = KNNBuffers.read(indices, as: UInt32.self, count: slots + 2 * k)
+                KNNAssert.same(Array(read.prefix(slots)), expected(k), k: k, "\(library), \(entry), k \(k)")
+                XCTAssertEqual(Array(read.suffix(2 * k)), [UInt32](repeating: 0xDEAD_BEEF, count: 2 * k),
+                               "\(library), \(entry), k \(k): index canaries")
+            }
+
+            // Descending: the indices without a values buffer are the indices with one.
+            let withValues = try await kernel.execute(
+                distances: distances, queryCount: queryCount, candidateCount: candidateCount, k: 8,
+                config: Metal4WarpSelectionConfig(mode: .descending, includeValues: true))
+            let without = try await kernel.execute(
+                distances: distances, queryCount: queryCount, candidateCount: candidateCount, k: 8,
+                config: Metal4WarpSelectionConfig(mode: .descending, includeValues: false))
+            XCTAssertNotNil(withValues.values, "\(library), descending: values were asked for")
+            XCTAssertNil(without.values, "\(library), descending: no values were asked for")
+            XCTAssertEqual(KNNBuffers.read(without.indices, as: UInt32.self, count: queryCount * 8),
+                           KNNBuffers.read(withValues.indices, as: UInt32.self, count: queryCount * 8),
+                           "\(library), descending: the same indices with and without a values buffer")
+
+            // A shape with nothing to select is refused before the encoder is touched: there is no scratch
+            // buffer of zero bytes, and a dispatch over zero queries does nothing a caller could want.
+            for (queries, k) in [(0, 8), (queryCount, 0)] {
+                let poisoned = try KNNBuffers.filled(UInt32(0xDEAD_BEEF), count: 16, device: device)
+                let refusal = try RefusedEncode.commit(on: context) { encoder in
+                    try kernel.encodeWarp(
+                        into: encoder, distances: distances, outputIndices: poisoned, outputValues: nil,
+                        queryCount: queries, candidateCount: candidateCount, k: k)
+                }
+                if let error = refusal as? VectorError {
+                    XCTAssertEqual(error.kind, .invalidData, "\(library), \(queries) queries, k \(k): \(error)")
+                } else {
+                    XCTFail("\(library), \(queries) queries, k \(k): encodeWarp must throw, got \(String(describing: refusal))")
+                }
+                XCTAssertEqual(KNNBuffers.read(poisoned, as: UInt32.self, count: 16),
+                               [UInt32](repeating: 0xDEAD_BEEF, count: 16),
+                               "\(library), \(queries) queries, k \(k): nothing was encoded")
+            }
         }
     }
 }

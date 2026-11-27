@@ -196,9 +196,7 @@ kernel void fused_l2_topk(
         const ulong cap_off = (ulong)q_id * K;
         for (uint i = tid; i < K; i += tgs) {
             result_indices[cap_off + i] = SENTINEL_INDEX;
-            if (result_distances != nullptr) {
-                result_distances[cap_off + i] = INFINITY;
-            }
+            result_distances[cap_off + i] = INFINITY;
         }
         return;
     }
@@ -244,9 +242,7 @@ kernel void fused_l2_topk(
         BestCand winner = parallel_min_reduce(scratch, local, tid, tgs);
         if (tid == 0) {
             result_indices[output_offset + sel] = winner.index;
-            if (result_distances != nullptr) {
-                result_distances[output_offset + sel] = winner.distance;
-            }
+            result_distances[output_offset + sel] = winner.distance;
             winner_thread = winner.index == SENTINEL_INDEX ? SENTINEL_INDEX : winner.pos;
         }
         // Publish the owner and finish all reads of this reduction's scratch.
@@ -526,9 +522,7 @@ kernel void warp_select_small_k_ascending(
             ? local_k[lane_id]
             : IndexDistance{SENTINEL_INDEX, prop.init_dist()};
         indices[output_offset + lane_id] = result.index;
-        if (values != nullptr) {
-            values[output_offset + lane_id] = result.distance;
-        }
+        values[output_offset + lane_id] = result.distance;
     }
 }
 
@@ -594,9 +588,7 @@ kernel void warp_select_small_k_descending(
             ? local_k[lane_id]
             : IndexDistance{SENTINEL_INDEX, prop.init_dist()};
         indices[output_offset + lane_id] = result.index;
-        if (values != nullptr) {
-            values[output_offset + lane_id] = result.distance;
-        }
+        values[output_offset + lane_id] = result.distance;
     }
 }
 
@@ -632,9 +624,7 @@ kernel void batch_select_k_nearest_ascending(
         if (tid == 0) {
             for (uint i = 0; i < k_param; ++i) {
                 indices[output_offset + i] = SENTINEL_INDEX;
-                if (values != nullptr) {
-                    values[output_offset + i] = INFINITY;
-                }
+                values[output_offset + i] = INFINITY;
             }
         }
         return;
@@ -694,14 +684,10 @@ kernel void batch_select_k_nearest_ascending(
         for (uint i = 0; i < k_param; ++i) {
             if (i < K) {
                 indices[output_offset + i] = heap_idx[i];
-                if (values != nullptr) {
-                    values[output_offset + i] = heap_dist[i];
-                }
+                values[output_offset + i] = heap_dist[i];
             } else {
                 indices[output_offset + i] = SENTINEL_INDEX;
-                if (values != nullptr) {
-                    values[output_offset + i] = INFINITY;
-                }
+                values[output_offset + i] = INFINITY;
             }
         }
     }
@@ -733,9 +719,7 @@ kernel void batch_select_k_nearest_descending(
         if (tid == 0) {
             for (uint i = 0; i < k_param; ++i) {
                 indices[output_offset + i] = SENTINEL_INDEX;
-                if (values != nullptr) {
-                    values[output_offset + i] = -INFINITY;
-                }
+                values[output_offset + i] = -INFINITY;
             }
         }
         return;
@@ -806,14 +790,10 @@ kernel void batch_select_k_nearest_descending(
         for (uint i = 0; i < k_param; ++i) {
             if (i < K) {
                 indices[output_offset + i] = sorted_idx[i];
-                if (values != nullptr) {
-                    values[output_offset + i] = sorted_dist[i];
-                }
+                values[output_offset + i] = sorted_dist[i];
             } else {
                 indices[output_offset + i] = SENTINEL_INDEX;
-                if (values != nullptr) {
-                    values[output_offset + i] = -INFINITY;
-                }
+                values[output_offset + i] = -INFINITY;
             }
         }
     }

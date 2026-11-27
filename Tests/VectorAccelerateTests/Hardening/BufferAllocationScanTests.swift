@@ -79,7 +79,7 @@ final class BufferAllocationScanTests: XCTestCase {
         "Sources/VectorAccelerate/Kernels/Metal4/StreamingTopKKernel.swift": 4,
         "Sources/VectorAccelerate/Kernels/Metal4/TopKSelectionKernel.swift": 6,
         "Sources/VectorAccelerate/Kernels/Metal4/UMAPGradientKernel.swift": 18,
-        "Sources/VectorAccelerate/Kernels/Metal4/WarpOptimizedSelectionKernel.swift": 7,
+        "Sources/VectorAccelerate/Kernels/Metal4/WarpOptimizedSelectionKernel.swift": 5,
         "Sources/VectorAccelerateBenchmarks/KernelUsageExamples.swift": 4,
     ]
 

@@ -81,7 +81,6 @@ final class BufferBindingScanTests: XCTestCase {
     /// `nullptr`, which is what a search for that word finds, and 15 in `NeuralQuantization.metal` that use
     /// the pointer as a truth value (`if (encoderBias)`, `decoderBias ? decoderBias[i] : 0.0f`).
     static let nullTestsStillInShaders: [String: Int] = [
-        "AdvancedTopK.metal": 10,
         "NeuralQuantization.metal": 15,
         "OptimizedMatrixOps.metal": 1,
         "ProductQuantization.metal": 1,
@@ -228,13 +227,6 @@ final class BufferBindingScanTests: XCTestCase {
         return nil
     }
 
-    /// Optional buffer parameters that no test passes nil for yet. Shrink-only.
-    static let notYetExercised: Set<String> = [
-        "WarpOptimizedSelectionKernel.swift: encode(outputValues)",
-        "WarpOptimizedSelectionKernel.swift: encodeBatch(outputValues)",
-        "WarpOptimizedSelectionKernel.swift: encodeWarp(outputValues)",
-    ]
-
     /// The body of `func name(` in masked Swift source, braces included, or nil.
     static func body(ofFunction name: String, inMasked text: String) -> String? {
         let head = try! NSRegularExpression(pattern: #"\bfunc\s+"# + NSRegularExpression.escapedPattern(for: name) + #"\s*\("#)
@@ -282,15 +274,12 @@ final class BufferBindingScanTests: XCTestCase {
         let covered = OptionalBufferArgumentTests.covered
         let scanned = Set(found.keys)
         let claimed = Set(covered.keys)
-        XCTAssertTrue(claimed.isDisjoint(with: Self.notYetExercised),
-                      "listed as covered and as not yet exercised: \(claimed.intersection(Self.notYetExercised).sorted())")
-        let accounted = claimed.union(Self.notYetExercised)
         XCTAssertEqual(
-            scanned.subtracting(accounted).sorted(), [],
+            scanned.subtracting(claimed).sorted(), [],
             "optional buffer parameters with no test that passes nil. Add one to OptionalBufferArgumentTests and to its `covered`.")
         XCTAssertEqual(
-            accounted.subtracting(scanned).sorted(), [],
-            "listed, but Sources declares no such optional buffer parameter any more. Take it out of the list.")
+            claimed.subtracting(scanned).sorted(), [],
+            "in `covered`, but Sources declares no such optional buffer parameter any more. Take it out.")
 
         let testFile = try SourceScan.files(under: "Tests/VectorAccelerateTests/Hardening", extension: "swift")
             .first { $0.name == "OptionalBufferArgumentTests.swift" }

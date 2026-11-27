@@ -60,7 +60,7 @@ final class WarpSelectionPaddingTests: XCTestCase {
                 from: poisonValues, byteCount: outCount * MemoryLayout<Float>.size)
 
             try await context.executeAndWait { _, encoder in
-                kernel.encodeWarp(
+                try kernel.encodeWarp(
                     into: encoder,
                     distances: distancesBuffer,
                     outputIndices: indicesBuffer,
@@ -134,7 +134,7 @@ final class WarpSelectionPaddingTests: XCTestCase {
                 from: poisonValues, byteCount: outCount * MemoryLayout<Float>.size)
 
             try await context.executeAndWait { _, encoder in
-                kernel.encodeWarp(
+                try kernel.encodeWarp(
                     into: encoder,
                     distances: distancesBuffer,
                     outputIndices: indicesBuffer,
