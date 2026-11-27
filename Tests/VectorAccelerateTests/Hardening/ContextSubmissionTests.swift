@@ -133,9 +133,11 @@ final class ContextSubmissionTests: XCTestCase {
     /// A submitted operation must keep its caller alive until GPU completion, even after cancellation.
     func testCancellationAfterCommitWaitsForGPUCompletion() async throws {
         guard ProcessInfo.processInfo.environment["VA_CHILD_ROLE"] == "cancel-after-commit" else {
-            let result = try XCTUnwrap(ChildTestRun.run(
+            guard let result = try ChildTestRun.run(
                 selectors: ["ContextSubmissionTests/testCancellationAfterCommitWaitsForGPUCompletion"],
-                environment: ["VA_CHILD_ROLE": "cancel-after-commit"], timeout: 30))
+                environment: ["VA_CHILD_ROLE": "cancel-after-commit"], timeout: 30) else {
+                throw XCTSkip("This runner cannot relaunch an XCTest child")
+            }
             XCTAssertTrue(result.finished, result.output)
             XCTAssertEqual(result.exitStatus, 0, result.output)
             return
@@ -219,12 +221,24 @@ final class ContextSubmissionTests: XCTestCase {
             }
         } else {
             let creations = try! NSRegularExpression(pattern: #"\bmakeCommandBuffer(?:Unsafe)?\s*\(\s*\)"#)
-            let commits = try! NSRegularExpression(pattern: #"(?:await\s+)?\b\w+\s*\.\s*commit(?:AndWait)?\s*\("#)
+            let binding = try! NSRegularExpression(pattern: #"\b(?:let|var)\s+(\w+)\s*(?::[^=\n]+)?=[^;{}\n]*$"#)
             for creation in SourceScan.matches(of: creations, in: text) {
+                let prefix = ns.substring(to: creation.range.location)
+                guard let declaration = SourceScan.matches(of: binding, in: prefix).last else { continue }
+                let name = (prefix as NSString).substring(with: declaration.range(at: 1))
                 let start = NSMaxRange(creation.range)
-                let rest = ns.substring(from: start)
-                guard let commit = SourceScan.matches(of: commits, in: rest).first else { continue }
-                let before = (rest as NSString).substring(to: commit.range.location)
+                var end = start, depth = 0
+                while end < ns.length {
+                    let character = ns.character(at: end)
+                    if character == 123 { depth += 1 }
+                    if character == 125 { depth -= 1; if depth < 0 { break } }
+                    end += 1
+                }
+                let rest = ns.substring(with: NSRange(location: start, length: end - start))
+                let commits = try! NSRegularExpression(pattern:
+                    #"(?:await\s+)?\b"# + NSRegularExpression.escapedPattern(for: name) + #"\s*\.\s*commit(?:AndWait)?\s*\("#)
+                let commit = SourceScan.matches(of: commits, in: rest).first
+                let before = (rest as NSString).substring(to: commit?.range.location ?? (rest as NSString).length)
                 if before.range(of: #"\bawait\b"#, options: .regularExpression) != nil { offsets.append(creation.range.location) }
             }
         }
@@ -240,6 +254,7 @@ final class ContextSubmissionTests: XCTestCase {
     }
 
     func testSubmissionScannerFixtures() {
+        XCTAssertEqual(Self.suspensionLines("let b = queue.makeCommandBuffer()!\na.commit()\nawait context.work()\nb.commit()", contextFile: false), [1])
         XCTAssertEqual(Self.suspensionLines("func execute<T: Sendable>(_ op: @Sendable (Buffer, Encoder) async throws -> T) async throws -> T {}", contextFile: true), [1])
         XCTAssertEqual(Self.suspensionLines("func executeAndWait(_ op: @Sendable (Buffer, Encoder) throws -> Void) async throws {}", contextFile: true), [])
         XCTAssertEqual(Self.suspensionLines("let cb = queue.makeCommandBuffer()!\nawait context.work()\ncb.commit()", contextFile: false), [1])
