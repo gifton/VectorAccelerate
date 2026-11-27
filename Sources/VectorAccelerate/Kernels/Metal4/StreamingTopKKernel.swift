@@ -349,7 +349,8 @@ public final class StreamingTopKKernel: @unchecked Sendable, Metal4Kernel {
     /// Updates running top-k by comparing chunk distances against current heap.
     ///
     /// - Parameters:
-    ///   - distances: Distance matrix for current chunk [queryCount × chunkSize]
+    ///   - distances: Distance matrix [queryCount × chunkSize], including padding on the last chunk.
+    ///     Padding is ignored; a shorter buffer throws before encoding.
     ///   - state: Current streaming state
     ///   - chunkBaseIndex: Global index offset for this chunk
     public func processChunk(
@@ -361,18 +362,45 @@ public final class StreamingTopKKernel: @unchecked Sendable, Metal4Kernel {
             throw VectorError.invalidOperation("Streaming already complete")
         }
 
+        guard chunkBaseIndex >= 0, chunkBaseIndex < state.config.totalVectorCount else {
+            throw VectorError.invalidInput("Chunk base must be inside the dataset")
+        }
+        let validCount = Int(min(Int64(state.config.chunkSize), state.config.totalVectorCount - chunkBaseIndex))
+        let (elements, overflow) = state.config.queryCount.multipliedReportingOverflow(by: state.config.chunkSize)
+        guard !overflow, elements <= distances.length / MemoryLayout<Float>.stride else {
+            throw VectorError.invalidInput("Chunk buffer must contain queryCount rows at the configured chunk stride")
+        }
+        let chunkDistances: any MTLBuffer
+        if validCount < state.config.chunkSize {
+            // Preserve the public padded-row layout; compact only the valid tail columns for the shader.
+            // StreamingTopKBindingTests.testPartialFinalChunkIgnoresPaddingForEveryQuery pins both strides.
+            let compact = try context.device.rawDevice.makeBufferChecked(
+                length: state.config.queryCount * validCount * MemoryLayout<Float>.stride,
+                options: .storageModePrivate, label: "StreamingTopK.tail")
+            try await context.executeBlitAndWait { _, encoder in
+                for query in 0..<state.config.queryCount {
+                    encoder.copy(from: distances, sourceOffset: query * state.config.chunkSize * MemoryLayout<Float>.stride,
+                        to: compact, destinationOffset: query * validCount * MemoryLayout<Float>.stride,
+                        size: validCount * MemoryLayout<Float>.stride)
+                }
+            }
+            chunkDistances = compact
+        } else {
+            chunkDistances = distances
+        }
+
         try await context.executeAndWait { [self] _, encoder in
             encoder.setComputePipelineState(processPipeline)
             encoder.label = "StreamingTopKProcessChunk"
 
             // Set buffers
-            encoder.setBuffer(distances, offset: 0, index: 0)
+            encoder.setBuffer(chunkDistances, offset: 0, index: 0)
             encoder.setBuffer(state.runningDistances, offset: 0, index: 2)
             encoder.setBuffer(state.runningIndices, offset: 0, index: 3)
 
             var params = StreamingProcessParams(
                 Q: UInt32(state.config.queryCount),
-                chunkSize: UInt32(state.config.chunkSize),
+                chunkSize: UInt32(validCount),
                 K: UInt32(state.config.k),
                 chunkBaseIndex: UInt64(chunkBaseIndex)
             )

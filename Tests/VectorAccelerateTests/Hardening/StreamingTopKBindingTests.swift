@@ -81,4 +81,21 @@ final class StreamingTopKBindingTests: XCTestCase {
             }
         }
     }
+    func testPartialFinalChunkIgnoresPaddingForEveryQuery() async throws {
+        try await ShippedKernelContexts.forEach { context, library in
+            let kernel = try await StreamingTopKKernel(context: context)
+            let state = try await kernel.initializeStreaming(config: .init(queryCount: 2, k: 1,
+                chunkSize: 2, totalVectorCount: 3))
+            let first = try KNNBuffers.make([[Float(10), 11], [20, 21]], device: context.device.rawDevice)
+            let last = try KNNBuffers.make([[Float(12), -1], [2, -2]], device: context.device.rawDevice)
+            try await kernel.processChunk(distances: first, state: state, chunkBaseIndex: 0)
+            try await kernel.processChunk(distances: last, state: state, chunkBaseIndex: 2)
+            let result = try await kernel.finalizeStreaming(state: state)
+            XCTAssertEqual(result.sortedResults(for: 0).map(\.index), [0], library)
+            XCTAssertEqual(result.sortedResults(for: 0).map(\.distance), [10], library)
+            XCTAssertEqual(result.sortedResults(for: 1).map(\.index), [2], library)
+            XCTAssertEqual(result.sortedResults(for: 1).map(\.distance), [2], library)
+        }
+    }
+
 }
