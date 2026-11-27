@@ -82,7 +82,6 @@ final class BufferBindingScanTests: XCTestCase {
     /// the pointer as a truth value (`if (encoderBias)`, `decoderBias ? decoderBias[i] : 0.0f`).
     static let nullTestsStillInShaders: [String: Int] = [
         "AdvancedTopK.metal": 10,
-        "DataTransformations.metal": 2,
         "L2Normalization.metal": 3,
         "NeuralQuantization.metal": 15,
         "OptimizedMatrixOps.metal": 1,
@@ -238,10 +237,6 @@ final class BufferBindingScanTests: XCTestCase {
         "ParallelReductionKernel.swift: blitToShared(indexBuffer)",
         "ParallelReductionKernel.swift: encodeReductionPass(inputIndices)",
         "ParallelReductionKernel.swift: encodeReductionPass(outputIndices)",
-        "ScalarQuantizationKernel.swift: encodeDequantize(scales)",
-        "ScalarQuantizationKernel.swift: encodeDequantize(zeroPoints)",
-        "ScalarQuantizationKernel.swift: encodeQuantize(scales)",
-        "ScalarQuantizationKernel.swift: encodeQuantize(zeroPoints)",
         "WarpOptimizedSelectionKernel.swift: encode(outputValues)",
         "WarpOptimizedSelectionKernel.swift: encodeBatch(outputValues)",
         "WarpOptimizedSelectionKernel.swift: encodeWarp(outputValues)",

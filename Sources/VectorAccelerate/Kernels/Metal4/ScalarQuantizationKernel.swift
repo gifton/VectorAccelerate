@@ -74,7 +74,13 @@ public struct ScalarQuantizationParameters: Sendable {
     /// Bit width
     public var bitWidth: UInt8
     /// Padding for alignment
-    private var padding: UInt8 = 0
+    /// Which per-channel buffers are absent: the shader's `absent_buffers`, bit 0 for the scales and bit 1
+    /// for the zero points. `ScalarQuantizationKernel.encodeQuantize` and `encodeDequantize` set it, from
+    /// the optionals they are handed, and nothing else does. It occupies what was a padding byte, so its
+    /// zero value means "both present"
+    /// (`OptionalBufferArgumentTests.testScalarQuantizationWithoutPerChannelBuffers` dispatches the shader
+    /// with a zero there and both buffers bound).
+    internal fileprivate(set) var absentBuffers: UInt8 = 0
 
     public init(
         numElements: Int,
@@ -180,6 +186,14 @@ public final class ScalarQuantizationKernel: @unchecked Sendable, Metal4Kernel {
     private let quantizeInt4Pipeline: any MTLComputePipelineState
     private let dequantizeInt4Pipeline: any MTLComputePipelineState
 
+    /// Bound in place of a per-channel buffer the caller did not pass. All four shaders declare both
+    /// buffers, and Metal API validation aborts the process on a dispatch that leaves a declared buffer
+    /// unbound. The shaders never read it: `absentBuffers` tells them which buffer is absent.
+    private let absentChannelBuffer: any MTLBuffer
+
+    private static let scalesAbsent: UInt8 = 1
+    private static let zeroPointsAbsent: UInt8 = 2
+
     // MARK: - Initialization
 
     /// Create a Metal 4 Scalar Quantization kernel.
@@ -202,6 +216,7 @@ public final class ScalarQuantizationKernel: @unchecked Sendable, Metal4Kernel {
         self.dequantizeInt8Pipeline = try await device.makeComputePipelineStateViaDescriptor(function: dqInt8)
         self.quantizeInt4Pipeline = try await device.makeComputePipelineStateViaDescriptor(function: qInt4)
         self.dequantizeInt4Pipeline = try await device.makeComputePipelineStateViaDescriptor(function: dqInt4)
+        self.absentChannelBuffer = try device.makeAbsentBufferStandIn(label: "ScalarQuantization.absentChannelBuffer")
     }
 
     // MARK: - Warm Up
@@ -212,7 +227,35 @@ public final class ScalarQuantizationKernel: @unchecked Sendable, Metal4Kernel {
 
     // MARK: - Encode API
 
+    /// What to bind for the two per-channel buffers, and the flag byte that says which of them is the
+    /// stand-in. Each bit and its binding come from the one optional, here and nowhere else.
+    private func channelBindings(
+        scales: (any MTLBuffer)?, zeroPoints: (any MTLBuffer)?
+    ) -> (scales: any MTLBuffer, zeroPoints: any MTLBuffer, absent: UInt8) {
+        var absent: UInt8 = 0
+        let scalesBinding: any MTLBuffer
+        if let scales {
+            scalesBinding = scales
+        } else {
+            scalesBinding = absentChannelBuffer
+            absent |= Self.scalesAbsent
+        }
+        let zeroPointsBinding: any MTLBuffer
+        if let zeroPoints {
+            zeroPointsBinding = zeroPoints
+        } else {
+            zeroPointsBinding = absentChannelBuffer
+            absent |= Self.zeroPointsAbsent
+        }
+        return (scalesBinding, zeroPointsBinding, absent)
+    }
+
     /// Encode quantization into an existing encoder.
+    ///
+    /// `scales` and `zeroPoints` are per-channel buffers and either may be nil. Without scales the shader
+    /// uses `parameters.globalScale` (and, unless the type is symmetric, `globalZeroPoint`) for every
+    /// element, whatever the quantization type says; with scales and without zero points it uses a zero
+    /// point of 0.
     @discardableResult
     public func encodeQuantize(
         into encoder: any MTLComputeCommandEncoder,
@@ -238,12 +281,14 @@ public final class ScalarQuantizationKernel: @unchecked Sendable, Metal4Kernel {
         encoder.setComputePipelineState(pipeline)
         encoder.label = "ScalarQuantize.\(bitWidth.rawValue)bit"
 
+        let channels = channelBindings(scales: scales, zeroPoints: zeroPoints)
+        var params = parameters
+        params.absentBuffers = channels.absent
+
         encoder.setBuffer(input, offset: 0, index: 0)
         encoder.setBuffer(output, offset: 0, index: 1)
-        encoder.setBuffer(scales, offset: 0, index: 2)
-        encoder.setBuffer(zeroPoints, offset: 0, index: 3)
-
-        var params = parameters
+        encoder.setBuffer(channels.scales, offset: 0, index: 2)
+        encoder.setBuffer(channels.zeroPoints, offset: 0, index: 3)
         encoder.setBytes(&params, length: MemoryLayout<ScalarQuantizationParameters>.size, index: 4)
 
         let config = Metal4ThreadConfiguration.linear(count: dispatchCount, pipeline: pipeline)
@@ -282,12 +327,14 @@ public final class ScalarQuantizationKernel: @unchecked Sendable, Metal4Kernel {
         encoder.setComputePipelineState(pipeline)
         encoder.label = "ScalarDequantize.\(bitWidth.rawValue)bit"
 
+        let channels = channelBindings(scales: scales, zeroPoints: zeroPoints)
+        var params = parameters
+        params.absentBuffers = channels.absent
+
         encoder.setBuffer(input, offset: 0, index: 0)
         encoder.setBuffer(output, offset: 0, index: 1)
-        encoder.setBuffer(scales, offset: 0, index: 2)
-        encoder.setBuffer(zeroPoints, offset: 0, index: 3)
-
-        var params = parameters
+        encoder.setBuffer(channels.scales, offset: 0, index: 2)
+        encoder.setBuffer(channels.zeroPoints, offset: 0, index: 3)
         encoder.setBytes(&params, length: MemoryLayout<ScalarQuantizationParameters>.size, index: 4)
 
         let config = Metal4ThreadConfiguration.linear(count: dispatchCount, pipeline: pipeline)

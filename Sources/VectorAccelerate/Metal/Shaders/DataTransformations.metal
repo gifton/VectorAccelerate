@@ -146,7 +146,17 @@ struct QuantizationParams {
     int8_t global_zero_point;
     uint8_t quantization_type;
     uint8_t bit_width;
-    uint8_t padding;
+    // Which of the two per-channel buffers the host has no data for (QuantizationAbsentBuffers). A buffer
+    // is always bound at both indices; for an absent one the host binds its own stand-in and sets the bit,
+    // and get_quant_params then does not read it. Set by ScalarQuantizationKernel.encodeQuantize and
+    // encodeDequantize, from the optionals they are handed. This byte was padding, so parameter bytes
+    // written with zero there mean "both present".
+    uint8_t absent_buffers;
+};
+
+enum QuantizationAbsentBuffers : uint8_t {
+    QUANT_SCALES_ABSENT = 1,
+    QUANT_ZERO_POINTS_ABSENT = 2
 };
 
 // Helper to determine scale and zero point (Global vs Per-Channel)
@@ -159,14 +169,16 @@ void get_quant_params(
     thread int8_t& zero_point
 ) {
     bool use_per_channel = (params.quantization_type == QUANT_PER_CHANNEL || params.quantization_type == QUANT_DYNAMIC);
+    const bool has_scales = (params.absent_buffers & QUANT_SCALES_ABSENT) == 0;
+    const bool has_zero_points = (params.absent_buffers & QUANT_ZERO_POINTS_ABSENT) == 0;
 
-    if (use_per_channel && scales != nullptr && params.elements_per_channel > 0) {
+    if (use_per_channel && has_scales && params.elements_per_channel > 0) {
         uint channel = tid / params.elements_per_channel;
         // Ensure channel index is valid
         if (channel < params.num_channels) {
             scale = scales[channel];
             // Retrieve zero point if available, otherwise assume 0 (symmetric)
-            zero_point = (zero_points != nullptr) ? zero_points[channel] : 0;
+            zero_point = has_zero_points ? zero_points[channel] : 0;
             return;
         }
     }

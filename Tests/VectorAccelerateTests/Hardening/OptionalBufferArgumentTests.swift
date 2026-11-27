@@ -42,6 +42,18 @@ final class OptionalBufferArgumentTests: XCTestCase {
         "ElementwiseKernel.swift: execute(inputB)": ("testElementwiseWithoutASecondOperand", .passesNil),
         "ElementwiseKernel.swift: encode(inputB)": ("testElementwiseWithoutASecondOperand", .passesNil),
         "ElementwiseKernel.swift: encodeInPlace(operand)": ("testElementwiseWithoutASecondOperand", .passesNil),
+        "ScalarQuantizationKernel.swift: encodeQuantize(scales)":
+            ("testScalarQuantizationWithoutPerChannelBuffers", .passesNil),
+        "ScalarQuantizationKernel.swift: encodeQuantize(zeroPoints)":
+            ("testScalarQuantizationWithoutPerChannelBuffers", .passesNil),
+        "ScalarQuantizationKernel.swift: encodeDequantize(scales)":
+            ("testScalarQuantizationWithoutPerChannelBuffers", .passesNil),
+        "ScalarQuantizationKernel.swift: encodeDequantize(zeroPoints)":
+            ("testScalarQuantizationWithoutPerChannelBuffers", .passesNil),
+        "ScalarQuantizationKernel.swift: channelBindings(scales)":
+            ("testScalarQuantizationWithoutPerChannelBuffers", .through("encodeQuantize(into:input:output:scales:zeroPoints:parameters:)")),
+        "ScalarQuantizationKernel.swift: channelBindings(zeroPoints)":
+            ("testScalarQuantizationWithoutPerChannelBuffers", .through("encodeDequantize(into:input:output:scales:zeroPoints:parameters:)")),
     ]
 
     // MARK: - Helpers
@@ -240,6 +252,134 @@ final class OptionalBufferArgumentTests: XCTestCase {
                                              threadsPerThreadgroup: MTLSize(width: 8, height: 1, depth: 1))
             }
             XCTAssertEqual(self.floats(rawOutput, 8), sums, "\(library): direct dispatch with zero padding and a buffer")
+        }
+    }
+
+    // MARK: - The stand-in
+
+    /// What the kernels bind where a shader declares a buffer the caller did not supply and the shader has
+    /// been told not to touch. Its content is chosen so that a shader which reads it by mistake cannot
+    /// produce something that looks like a result: every 32-bit word is a NaN as a float, and every byte
+    /// is nonzero. A kernel that binds it as an unused output can check afterwards that nothing wrote it.
+    func testTheStandInForAnAbsentBufferIsPoison() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let standIn = try device.makeAbsentBufferStandIn(label: "OptionalBufferArgumentTests.standIn")
+
+        XCTAssertEqual(standIn.length, AbsentBufferStandIn.byteCount)
+        XCTAssertEqual(KNNBuffers.read(standIn, as: UInt32.self, count: AbsentBufferStandIn.byteCount / 4),
+                       [UInt32](repeating: AbsentBufferStandIn.pattern, count: AbsentBufferStandIn.byteCount / 4))
+        XCTAssertTrue(Float(bitPattern: AbsentBufferStandIn.pattern).isNaN, "a float read of the stand-in is a NaN")
+        XCTAssertFalse(KNNBuffers.read(standIn, as: UInt8.self, count: AbsentBufferStandIn.byteCount).contains(0),
+                       "no byte of the stand-in is zero")
+        XCTAssertTrue(AbsentBufferStandIn.isIntact(standIn))
+
+        standIn.contents().storeBytes(of: Float(4), toByteOffset: 0, as: Float.self)
+        XCTAssertFalse(AbsentBufferStandIn.isIntact(standIn), "a write to the stand-in shows")
+    }
+
+    // MARK: - Scalar quantization
+
+    /// `ScalarQuantizationKernel.encodeQuantize` and `encodeDequantize` with no per-channel buffers, with
+    /// one of the two, and with both. Every expected code is exact: `q = rint(x / scale + zeroPoint)` on
+    /// values that are whole multiples of the scale.
+    ///
+    /// Besides the abort under `MTL_DEBUG_LAYER=1`, this test fails in any run if either "absent" bit and
+    /// its binding disagree: the stand-in reads as a NaN scale and as zero points of 127 and -1.
+    func testScalarQuantizationWithoutPerChannelBuffers() async throws {
+        try await ShippedKernelContexts.forEach { context, library in
+            let kernel = try await ScalarQuantizationKernel(context: context)
+            let device = context.device.rawDevice
+            let values: [Float] = [-2, -1.5, -1, -0.5, 0, 0.5, 1, 1.5]
+            let input = try self.buffer(values, device)
+
+            // No per-channel buffer at all: the global scale, and no zero point for the symmetric type.
+            let symmetric = ScalarQuantizationParameters(numElements: 8, globalScale: 0.5)
+            let codes = try self.buffer([Int8](repeating: 99, count: 10), device)
+            try await context.executeAndWait { _, encoder in
+                kernel.encodeQuantize(
+                    into: encoder, input: input, output: codes, scales: nil, zeroPoints: nil, parameters: symmetric)
+            }
+            XCTAssertEqual(KNNBuffers.read(codes, as: Int8.self, count: 10), [-4, -3, -2, -1, 0, 1, 2, 3, 99, 99],
+                           "\(library): quantize, no per-channel buffers")
+            let restored = try self.buffer([Float](repeating: -12345, count: 10), device)
+            try await context.executeAndWait { _, encoder in
+                kernel.encodeDequantize(
+                    into: encoder, input: codes, output: restored, scales: nil, zeroPoints: nil, parameters: symmetric)
+            }
+            XCTAssertEqual(self.floats(restored, 10), values + [-12345, -12345], "\(library): dequantize, no per-channel buffers")
+
+            /// Quantizes `input` and dequantizes the result with the same buffers and parameters.
+            func roundTrip(
+                _ parameters: ScalarQuantizationParameters, scales: (any MTLBuffer)?, zeroPoints: (any MTLBuffer)?
+            ) async throws -> (codes: [Int8], restored: [Float]) {
+                let codes = try self.buffer([Int8](repeating: 99, count: 8), device)
+                try await context.executeAndWait { _, encoder in
+                    kernel.encodeQuantize(into: encoder, input: input, output: codes,
+                                          scales: scales, zeroPoints: zeroPoints, parameters: parameters)
+                }
+                let restored = try self.buffer([Float](repeating: -12345, count: 8), device)
+                try await context.executeAndWait { _, encoder in
+                    kernel.encodeDequantize(into: encoder, input: codes, output: restored,
+                                            scales: scales, zeroPoints: zeroPoints, parameters: parameters)
+                }
+                return (KNNBuffers.read(codes, as: Int8.self, count: 8), self.floats(restored, 8))
+            }
+
+            // The same at 4 bits, two codes to a byte: only the round trip is compared.
+            let nibbles = try await roundTrip(
+                ScalarQuantizationParameters(numElements: 8, globalScale: 0.5, bitWidth: .int4), scales: nil, zeroPoints: nil)
+            XCTAssertEqual(nibbles.restored, values, "\(library): int4 round trip, no per-channel buffers")
+
+            // Two channels of four, with scales and without zero points; then with both.
+            let perChannel = ScalarQuantizationParameters(
+                numElements: 8, numChannels: 2, globalScale: 0.5, quantizationType: .perChannel)
+            let scales = try self.buffer([Float(0.5), 0.25], device)
+            let zeroPoints = try self.buffer([Int8(1), -1], device)
+            let scalesOnly = try await roundTrip(perChannel, scales: scales, zeroPoints: nil)
+            XCTAssertEqual(scalesOnly.codes, [-4, -3, -2, -1, 0, 2, 4, 6], "\(library): per-channel scales, no zero points")
+            XCTAssertEqual(scalesOnly.restored, values, "\(library): per-channel scales, no zero points, round trip")
+            let both = try await roundTrip(perChannel, scales: scales, zeroPoints: zeroPoints)
+            XCTAssertEqual(both.codes, [-3, -2, -1, 0, -1, 1, 3, 5], "\(library): per-channel scales and zero points")
+            XCTAssertEqual(both.restored, values, "\(library): per-channel scales and zero points, round trip")
+
+            // A per-channel type with no scales buffer: the shader's fallback, kept, is the global pair.
+            let fallback = try await roundTrip(
+                ScalarQuantizationParameters(numElements: 8, numChannels: 2, globalScale: 0.5, globalZeroPoint: 3,
+                                             quantizationType: .perChannel),
+                scales: nil, zeroPoints: nil)
+            XCTAssertEqual(fallback.codes, [-1, 0, 1, 2, 3, 4, 5, 6], "\(library): per-channel type, no scales: the global scale and zero point")
+            XCTAssertEqual(fallback.restored, values, "\(library): per-channel type, no scales, round trip")
+
+            // A direct dispatch with the parameter bytes as a caller wrote them before the flags had a name:
+            // zero where the padding was, and both buffers bound. Zero means "present", so both are used.
+            var raw = [UInt8](repeating: 0, count: 20)
+            raw.withUnsafeMutableBytes { bytes in
+                bytes.storeBytes(of: UInt32(8), toByteOffset: 0, as: UInt32.self)    // num_elements
+                bytes.storeBytes(of: UInt32(2), toByteOffset: 4, as: UInt32.self)    // num_channels
+                bytes.storeBytes(of: UInt32(4), toByteOffset: 8, as: UInt32.self)    // elements_per_channel
+                bytes.storeBytes(of: Float(0.5), toByteOffset: 12, as: Float.self)   // global_scale
+                bytes.storeBytes(of: Int8(0), toByteOffset: 16, as: Int8.self)       // global_zero_point
+                bytes.storeBytes(of: UInt8(2), toByteOffset: 17, as: UInt8.self)     // quantization_type: per channel
+                bytes.storeBytes(of: UInt8(8), toByteOffset: 18, as: UInt8.self)     // bit_width
+                // byte 19 was padding: zero
+            }
+            let rawParameters = raw
+            let rawCodes = try self.buffer([Int8](repeating: 99, count: 8), device)
+            let shaders = try await context.shaderCompiler.getDefaultLibrary()
+            let function = try XCTUnwrap(shaders.makeFunction(name: "quantize_int8_kernel"))
+            let pipeline = try await device.makeComputePipelineStateViaDescriptor(function: function)
+            try await context.executeAndWait { _, encoder in
+                encoder.setComputePipelineState(pipeline)
+                encoder.setBuffer(input, offset: 0, index: 0)
+                encoder.setBuffer(rawCodes, offset: 0, index: 1)
+                encoder.setBuffer(scales, offset: 0, index: 2)
+                encoder.setBuffer(zeroPoints, offset: 0, index: 3)
+                rawParameters.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: 20, index: 4) }
+                encoder.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                                             threadsPerThreadgroup: MTLSize(width: 8, height: 1, depth: 1))
+            }
+            XCTAssertEqual(KNNBuffers.read(rawCodes, as: Int8.self, count: 8), [-3, -2, -1, 0, -1, 1, 3, 5],
+                           "\(library): direct dispatch with zero padding and both buffers")
         }
     }
 }

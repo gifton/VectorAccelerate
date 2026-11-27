@@ -254,7 +254,8 @@ public final class ElementwiseKernel: @unchecked Sendable, Metal4Kernel, Fusible
 
     /// Bound in place of a second operand when the caller passes none. Both shaders declare that buffer,
     /// and Metal API validation aborts the process on a dispatch that leaves a declared buffer unbound.
-    /// The shaders never read it: `operandAbsent` tells them to take the scalar.
+    /// The shaders never read it: `operandAbsent` tells them to take the scalar. Its content is the
+    /// poison of `AbsentBufferStandIn`, so a read by mistake gives NaN and not a plausible value.
     private let absentOperandBuffer: any MTLBuffer
 
     // MARK: - Initialization
@@ -275,8 +276,7 @@ public final class ElementwiseKernel: @unchecked Sendable, Metal4Kernel, Fusible
         let device = context.device.rawDevice
         self.pipelineOutOfPlace = try await device.makeComputePipelineStateViaDescriptor(function: outOfPlaceFunc)
         self.pipelineInPlace = try await device.makeComputePipelineStateViaDescriptor(function: inPlaceFunc)
-        self.absentOperandBuffer = try device.makeBufferChecked(
-            length: MemoryLayout<Float>.size, options: .storageModeShared, label: "Elementwise.absentOperand")
+        self.absentOperandBuffer = try device.makeAbsentBufferStandIn(label: "Elementwise.absentOperand")
     }
 
     // MARK: - Warm Up
