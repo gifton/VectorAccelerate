@@ -34,6 +34,27 @@ The ten statistics aborts under both validation layers remain deferred; the earl
 1,024/1,536-dimensional IVF discrepancy remains unexplained, despite passing current
 regressions. Earlier checkpoint text below is retained as historical evidence.
 
+**Independent review follow-up — 27 November 2026 UTC:** three GPT-6.2 Astra seats
+reviewed shaders/host kernels, host infrastructure, and test honesty for consumer-port
+batch 2. The confirmed Important findings were reproduced and fixed: postcommit
+cancellation/lease lifetime, exact IVF row sizes, partial streaming chunks, selection
+count conversion and batch scratch sizing, reduction index readback/singletons, explicit
+validation environments and nonempty runs, complete child-test execution, and
+receiver-specific command-buffer scanning. Additional inherited host failures were also
+closed: vector addition's padded-bucket readback, the VA3-021 `vectorMultiply` phantom,
+and negative indices in all three IVF accessors (`IntegrationBoundaryTests`). Generic
+`execute` now checks GPU completion errors; that exceptional branch is source-reviewed,
+without deliberate device-failure injection. Full gate results belong to the uncommitted
+batch execution report; scoped passes alone are not whole-suite qualification.
+
+Deferred review minors: the scalar-quantization zero-point comment is too broad; one
+fused allocation helper has a misplaced return-value comment; pipeline-factory comments
+overstate universal helper use and successful compilation; poison/canary comments
+promise more observability than final byte equality proves; custom pipeline compilation
+still drops its diagnostic label; and one elementwise test comment still says zero where
+the stand-in is poison. These do not alter the reviewed numerical results, but remain
+recorded defects rather than being silently treated as resolved.
+
 **Slice 9 completed: VA3-015 is FIXED.** Correlation finalization now avoids fast-math
 variance-product overflow/underflow and divides by the smaller finite norm first so tiny
 representable correlations survive. Histogram finite-value gates and LSE/softmax infinity

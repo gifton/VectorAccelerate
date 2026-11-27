@@ -10,8 +10,10 @@ context ends the encoder and submits the command buffer; the closure must do nei
 Both entries wait for GPU completion before returning normally. `executeBlitAndWait`
 already used a synchronous closure.
 
-This is a source change for callers whose closures suspend. The two affected repository
-callers in `VectorCoreIntegration` now calculate threadgroup geometry before encoding.
+This is a source change for callers whose closures suspend. The affected addition caller
+in `VectorCoreIntegration` calculates threadgroup geometry before encoding; multiplication
+now delegates to the existing elementwise kernel after review found its former pipeline
+name did not resolve.
 The async signatures of the context methods themselves are unchanged.
 
 The old async closure could yield after reserving a command-queue slot and before
@@ -53,6 +55,13 @@ against exact references, throwing closures through both compute entries, and su
 submissions after immediate cancellation. The child completed on Swift Build and native,
 debug and release, with no validation, API validation, shader validation, and both layers.
 
+`ContextSubmissionTests.testCancellationAfterCommitWaitsForGPUCompletion` holds the GPU
+behind a shared event, cancels inside compute/blit encoding, and checks that the caller
+cannot return before the event is released. Cancellation after submission is delivered
+only after completion, so a caller cannot return a pooled buffer early. Generic `execute`
+also checks the completed buffer's error before returning its result; that error branch
+is source-reviewed, without deliberately injecting a GPU device failure.
+
 `ContextSubmissionTests.testNothingSuspendsBetweenCreatingACommandBufferAndCommittingIt`
 guards the closure signatures and scans direct command-buffer creation for intervening
 awaits. It recognizes `commitAndWait` as a submitting helper. This is a lexical guard:
@@ -82,3 +91,7 @@ and 23.28–23.29 MB after. Metal reported 737,280 allocated bytes in every snap
 These are live-allocation samples, not allocation counts or peaks; the allocator's peak
 field returned zero and is not treated as a measurement. The uncommitted scratch test
 and raw repetition logs are retained with the execution ledger for reproduction.
+
+These measurements isolate the synchronous-closure change before the review follow-ups
+to cancellation and completion-error handling; they are not a fresh benchmark of the
+final reviewed commit.

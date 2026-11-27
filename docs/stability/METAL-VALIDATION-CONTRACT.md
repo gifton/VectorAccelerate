@@ -79,6 +79,12 @@ distances `[0, 0, 0, 0]` for each query. The corrected binding exposed a second 
 ended the context's encoder itself. It now uses separate context-owned blit and compute passes.
 The API remains deprecated.
 
+Review additionally found that a padded final chunk could contribute candidates beyond
+the dataset. The host now compacts only the valid tail columns before dispatch, preserving
+the existing fixed row stride for callers and the shader argument layout.
+`StreamingTopKBindingTests.testPartialFinalChunkIgnoresPaddingForEveryQuery` uses two
+queries whose padding would otherwise win. Shorter-than-declared chunk storage is refused.
+
 All allocations in `FusedL2TopKKernel` use checked helpers. The four device-limit refusals in
 `FusedL2TopKRoutePolicyTests` run under API validation; `BufferAllocationScanTests` prevents the
 unchecked-allocation list from growing. This is not a claim that all legacy allocations elsewhere
@@ -109,7 +115,9 @@ An ordinary test run also executes
 `ValidationRelaunchTests.testValidationOnlyTestsSurviveAPIValidationInAChildProcess`: it launches
 the nine coverage-table tests, both streaming classes and the four device-limit tests in a child
 with API validation enabled. A 120-second deadline bounds hangs and the failure includes the last
-started test and child diagnostics. `testEverySelectorResolves` checks XCTest's discovered names.
+started test and child diagnostics. `testEverySelectorResolves` checks XCTest's discovered names. The parent also compares
+the child's passed-method set with the full expanded selector set, so a successful subtotal
+cannot hide a missing test (`testChildSummaryRequiresEverySelectedTest`).
 The relaunch skips when a layer is already enabled, when
 `VECTORACCELERATE_SKIP_VALIDATION_RELAUNCH` is set, or on a runner that cannot launch an XCTest
 child (currently supported on macOS). The local job is still required for shader validation and
@@ -201,3 +209,21 @@ With the helper in place, the survey under `MTL_SHADER_VALIDATION=1` alone (nati
 and the logs hold no shader-validation report. The ten `computeBasicStatistics` tests pass in this
 environment; the check that stops them belongs to the API layer, so they abort only when both layers
 are on, and the known-aborts list has entries for `both` only.
+
+## Review follow-up guards
+
+`SelectionShapeValidationTests` exercises all five public selection entry points with
+invalid counts in bounded API-validation children. `testSelectionScratchIncludesEveryBatch`
+checks the actual allocation length; numerical output and shader validation alone did not
+catch a deliberately omitted batch factor on this device. The two-batch result fixture
+separately checks both matrices. Indexed singleton reductions now return position zero,
+and index readback uses checked allocation; the allocation scanner's allowance shrank.
+
+`IntegrationBoundaryTests` checks logical vector result lengths, public multiplication
+through a real kernel, and the negative/first/last/upper boundaries of all three IVF
+accessors. The phantom-name scanner no longer has an exception for vectorMultiply.
+
+`Scripts/tests/test_validation_gate.py` exercises unknown/empty leg labels, inherited
+validation settings, zero executed tests, empty survey selection and survey environment
+isolation. The gate and survey clear inherited validation-layer settings (including the
+API layer's diagnostic-only error mode) before applying their explicit settings.
