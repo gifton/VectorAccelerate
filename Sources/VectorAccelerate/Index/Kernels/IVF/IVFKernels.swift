@@ -166,7 +166,7 @@ public struct IVFListStructure: Sendable {
 
     /// Get the count of vectors in a specific list.
     public func listCount(at index: Int) -> Int {
-        guard index < numLists else { return 0 }
+        guard index >= 0, index < numLists else { return 0 }
         let offsets = listOffsets.contents().bindMemory(to: UInt32.self, capacity: numLists + 1)
         return Int(offsets[index + 1]) - Int(offsets[index])
     }
@@ -280,7 +280,7 @@ public struct IVFSearchResult: Sendable {
 
     /// Extract results for a specific query.
     public func results(for queryIndex: Int) -> [(index: Int, distance: Float)] {
-        guard queryIndex < numQueries else { return [] }
+        guard queryIndex >= 0, queryIndex < numQueries else { return [] }
 
         let offset = queryIndex * k
         let indexPtr = indices.contents().bindMemory(to: UInt32.self, capacity: numQueries * k)
@@ -345,7 +345,7 @@ public struct IVFCoarseResult: Sendable {
 
     /// Get selected lists for a query.
     public func selectedLists(for queryIndex: Int) -> [Int] {
-        guard queryIndex < numQueries else { return [] }
+        guard queryIndex >= 0, queryIndex < numQueries else { return [] }
 
         let offset = queryIndex * nprobe
         let indexPtr = listIndices.contents().bindMemory(to: UInt32.self, capacity: numQueries * nprobe)
