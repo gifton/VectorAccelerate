@@ -308,19 +308,29 @@ public final class WarpOptimizedSelectionKernel: @unchecked Sendable, Metal4Kern
 
     // MARK: - Warm Up
 
-    /// The buffer to bind for the selected values: the caller's, or a private scratch buffer of the full
-    /// output size when the caller passes none. `counts` are the factors of the number of output slots;
-    /// a product that does not fit in `Int`, or a buffer the device cannot hold, throws
-    /// `VectorError.bufferAllocationFailed`.
-    private func valuesBinding(_ outputValues: (any MTLBuffer)?, counts: [Int], label: String) throws -> any MTLBuffer {
+    /// The caller's values buffer or full-size scratch. Internal so
+    /// OptionalBufferArgumentTests.testSelectionScratchIncludesEveryBatch can inspect the allocation.
+    func valuesBinding(_ outputValues: (any MTLBuffer)?, batchSize: Int = 1,
+                       queryCount: Int, k: Int, label: String) throws -> any MTLBuffer {
         if let outputValues { return outputValues }
+        let bytes = try outputBytes(batchSize: batchSize, queryCount: queryCount, k: k)
+        return try context.device.rawDevice.makeBufferChecked(length: bytes, options: .storageModePrivate, label: label)
+    }
+
+    private func outputBytes(batchSize: Int = 1, queryCount: Int, k: Int) throws -> Int {
         var bytes = MemoryLayout<Float>.size
-        for count in counts {
+        for count in [batchSize, queryCount, k] {
             let (product, overflow) = bytes.multipliedReportingOverflow(by: count)
             guard !overflow else { throw VectorError.bufferAllocationFailed(size: Int.max) }
             bytes = product
         }
-        return try context.device.rawDevice.makeBufferChecked(length: bytes, options: .storageModePrivate, label: label)
+        return bytes
+    }
+
+    private func validateCounts(batchSize: Int = 1, queryCount: Int, candidateCount: Int, k: Int) throws {
+        guard [batchSize, queryCount, candidateCount, k].allSatisfy({ (1...Int(UInt32.max)).contains($0) }) else {
+            throw VectorError.invalidInput("Selection counts must be positive and representable as UInt32")
+        }
     }
 
     public func warmUp() async throws {
@@ -351,7 +361,7 @@ public final class WarpOptimizedSelectionKernel: @unchecked Sendable, Metal4Kern
     ///   - k: Number of top elements to select (must be ≤ 32)
     ///   - mode: Selection mode (ascending or descending)
     /// - Returns: Encoding result
-    /// - Throws: `VectorError.invalidInput` when `queryCount` or `k` is below 1, and
+    /// - Throws: `VectorError.invalidInput` when a count is outside `1...UInt32.max`, and
     ///   `VectorError.bufferAllocationFailed` when a scratch buffer is needed and cannot be had. Both
     ///   before the encoder is touched.
     @discardableResult
@@ -366,10 +376,8 @@ public final class WarpOptimizedSelectionKernel: @unchecked Sendable, Metal4Kern
         mode: Metal4WarpSelectionMode = .ascending
     ) throws -> Metal4EncodingResult {
         // Everything that can fail happens before the encoder is touched.
-        guard queryCount >= 1, k >= 1 else {
-            throw VectorError.invalidInput("queryCount and k must be at least 1, got queryCount \(queryCount), k \(k)")
-        }
-        let values = try valuesBinding(outputValues, counts: [queryCount, k], label: "WarpSelection.values.scratch")
+        try validateCounts(queryCount: queryCount, candidateCount: candidateCount, k: k)
+        let values = try valuesBinding(outputValues, queryCount: queryCount, k: k, label: "WarpSelection.values.scratch")
         let pipeline = mode == .ascending ? warpAscendingPipeline : warpDescendingPipeline
 
         encoder.setComputePipelineState(pipeline)
@@ -417,7 +425,7 @@ public final class WarpOptimizedSelectionKernel: @unchecked Sendable, Metal4Kern
     ///   - k: Number of top elements to select (must be ≤ 128)
     ///   - mode: Selection mode
     /// - Returns: Encoding result
-    /// - Throws: `VectorError.invalidInput` when `batchSize`, `queryCount` or `k` is below 1, and
+    /// - Throws: `VectorError.invalidInput` when a count is outside `1...UInt32.max`, and
     ///   `VectorError.bufferAllocationFailed` when a scratch buffer is needed and cannot be had. Both
     ///   before the encoder is touched.
     @discardableResult
@@ -433,12 +441,9 @@ public final class WarpOptimizedSelectionKernel: @unchecked Sendable, Metal4Kern
         mode: Metal4WarpSelectionMode = .ascending
     ) throws -> Metal4EncodingResult {
         // Everything that can fail happens before the encoder is touched.
-        guard batchSize >= 1, queryCount >= 1, k >= 1 else {
-            throw VectorError.invalidInput(
-                "batchSize, queryCount and k must be at least 1, got batchSize \(batchSize), queryCount \(queryCount), k \(k)")
-        }
+        try validateCounts(batchSize: batchSize, queryCount: queryCount, candidateCount: candidateCount, k: k)
         let values = try valuesBinding(
-            outputValues, counts: [batchSize, queryCount, k], label: "WarpBatchSelection.values.scratch")
+            outputValues, batchSize: batchSize, queryCount: queryCount, k: k, label: "WarpBatchSelection.values.scratch")
         let pipeline = mode == .ascending ? batchAscendingPipeline : batchDescendingPipeline
 
         encoder.setComputePipelineState(pipeline)
@@ -550,19 +555,18 @@ public final class WarpOptimizedSelectionKernel: @unchecked Sendable, Metal4Kern
             throw VectorError.invalidInput("K must be ≤ \(maxBatchK)")
         }
 
+        try validateCounts(queryCount: queryCount, candidateCount: candidateCount, k: k)
         let device = context.device.rawDevice
         let actualK = min(k, candidateCount)
 
         // Allocate output buffers
-        let indicesSize = queryCount * actualK * MemoryLayout<UInt32>.size
-        guard let indicesBuffer = device.makeBuffer(length: indicesSize, options: .storageModeShared) else {
-            throw VectorError.bufferAllocationFailed(size: indicesSize)
-        }
-        indicesBuffer.label = "WarpSelection.indices"
+        let indicesSize = try outputBytes(queryCount: queryCount, k: actualK)
+        let indicesBuffer = try device.makeBufferChecked(length: indicesSize, options: .storageModeShared,
+                                                       label: "WarpSelection.indices")
 
         let valuesBuffer: (any MTLBuffer)?
         if config.includeValues {
-            let valuesSize = queryCount * actualK * MemoryLayout<Float>.size
+            let valuesSize = indicesSize
             valuesBuffer = try device.makeBufferChecked(
                 length: valuesSize, options: .storageModeShared, label: "WarpSelection.values")
         } else {
@@ -619,20 +623,17 @@ public final class WarpOptimizedSelectionKernel: @unchecked Sendable, Metal4Kern
             throw VectorError.invalidInput("K must be between 1 and \(maxBatchK)")
         }
 
+        try validateCounts(batchSize: batchSize, queryCount: queryCount, candidateCount: candidateCount, k: k)
         let device = context.device.rawDevice
         let actualK = min(k, candidateCount)
-        let totalElements = batchSize * queryCount * actualK
-
         // Allocate output buffers
-        let indicesSize = totalElements * MemoryLayout<UInt32>.size
-        guard let indicesBuffer = device.makeBuffer(length: indicesSize, options: .storageModeShared) else {
-            throw VectorError.bufferAllocationFailed(size: indicesSize)
-        }
-        indicesBuffer.label = "WarpBatchSelection.indices"
+        let indicesSize = try outputBytes(batchSize: batchSize, queryCount: queryCount, k: actualK)
+        let indicesBuffer = try device.makeBufferChecked(length: indicesSize, options: .storageModeShared,
+                                                       label: "WarpBatchSelection.indices")
 
         let valuesBuffer: (any MTLBuffer)?
         if config.includeValues {
-            let valuesSize = totalElements * MemoryLayout<Float>.size
+            let valuesSize = indicesSize
             valuesBuffer = try device.makeBufferChecked(
                 length: valuesSize, options: .storageModeShared, label: "WarpBatchSelection.values")
         } else {

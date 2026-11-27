@@ -588,6 +588,16 @@ final class OptionalBufferArgumentTests: XCTestCase {
     ///
     /// The input is the exact distance matrix of an integer fixture with ties and duplicates, so the
     /// selected indices can be compared with the reference bit for bit.
+    func testSelectionScratchIncludesEveryBatch() async throws {
+        try await ShippedKernelContexts.forEach { context, library in
+            let kernel = try await WarpOptimizedSelectionKernel(context: context)
+            for k in [33, 128] {
+                let scratch = try kernel.valuesBinding(nil, batchSize: 2, queryCount: 5, k: k, label: "scratch size check")
+                XCTAssertEqual(scratch.length, 2 * 5 * k * MemoryLayout<Float>.stride, library)
+            }
+        }
+    }
+
     func testSelectionWithoutValues() async throws {
         try await ShippedKernelContexts.forEach { context, library in
             let kernel = try await WarpOptimizedSelectionKernel(context: context)
@@ -604,6 +614,15 @@ final class OptionalBufferArgumentTests: XCTestCase {
             func expected(_ k: Int) -> [UInt32] { KNNReference.flatTopK(rows, k: k).indices }
             let indicesOnly = Metal4WarpSelectionConfig(mode: .ascending, includeValues: false)
 
+            // Two distinct batches make omitting the batch factor from scratch size observable.
+            let secondMatrix = matrix.map { Array($0.reversed()) }
+            let batchDistances = try KNNBuffers.make(matrix + secondMatrix, device: device)
+            func expectedBatches(_ k: Int) -> [UInt32] {
+                (matrix + secondMatrix).flatMap { row in
+                    row.enumerated().sorted { ($0.element, $0.offset) < ($1.element, $1.offset) }
+                        .prefix(k).map { UInt32($0.offset) }
+                }
+            }
             // execute and executeBatch, with no values wanted
             for k in [8, 32] {
                 let result = try await kernel.execute(
@@ -614,16 +633,16 @@ final class OptionalBufferArgumentTests: XCTestCase {
             }
             for k in [33, 128] {
                 let result = try await kernel.executeBatch(
-                    distances: distances, batchSize: 1, queryCount: queryCount, candidateCount: candidateCount, k: k,
+                    distances: batchDistances, batchSize: 2, queryCount: queryCount, candidateCount: candidateCount, k: k,
                     config: indicesOnly)
                 XCTAssertNil(result.values, "\(library), executeBatch, k \(k): no values were asked for")
-                KNNAssert.same(KNNBuffers.read(result.indices, as: UInt32.self, count: queryCount * k), expected(k),
+                KNNAssert.same(KNNBuffers.read(result.indices, as: UInt32.self, count: 2 * queryCount * k), expectedBatches(k),
                                k: k, "\(library), executeBatch, k \(k)")
             }
 
             // The three raw entries on a caller's encoder, with two canary rows after the indices.
             for (entry, k) in [("encodeWarp", 8), ("encodeBatch", 33), ("encode", 8), ("encode", 33)] {
-                let slots = queryCount * k
+                let slots = queryCount * k * (entry == "encodeBatch" ? 2 : 1)
                 let indices = try KNNBuffers.filled(UInt32(0xDEAD_BEEF), count: slots + 2 * k, device: device)
                 try await context.executeAndWait { _, encoder in
                     switch entry {
@@ -633,8 +652,8 @@ final class OptionalBufferArgumentTests: XCTestCase {
                             queryCount: queryCount, candidateCount: candidateCount, k: k)
                     case "encodeBatch":
                         try kernel.encodeBatch(
-                            into: encoder, distances: distances, outputIndices: indices, outputValues: nil,
-                            batchSize: 1, queryCount: queryCount, candidateCount: candidateCount, k: k)
+                            into: encoder, distances: batchDistances, outputIndices: indices, outputValues: nil,
+                            batchSize: 2, queryCount: queryCount, candidateCount: candidateCount, k: k)
                     default:
                         try kernel.encode(
                             into: encoder, distances: distances, outputIndices: indices, outputValues: nil,
@@ -642,7 +661,7 @@ final class OptionalBufferArgumentTests: XCTestCase {
                     }
                 }
                 let read = KNNBuffers.read(indices, as: UInt32.self, count: slots + 2 * k)
-                KNNAssert.same(Array(read.prefix(slots)), expected(k), k: k, "\(library), \(entry), k \(k)")
+                KNNAssert.same(Array(read.prefix(slots)), entry == "encodeBatch" ? expectedBatches(k) : expected(k), k: k, "\(library), \(entry), k \(k)")
                 XCTAssertEqual(Array(read.suffix(2 * k)), [UInt32](repeating: 0xDEAD_BEEF, count: 2 * k),
                                "\(library), \(entry), k \(k): index canaries")
             }
