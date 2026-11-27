@@ -74,37 +74,18 @@ final class BufferBindingScanTests: XCTestCase {
         return hits.sorted { ($0.line, $0.what) < ($1.line, $1.what) }.map { "line \($0.line): \($0.what)" }
     }
 
-    /// Null tests that are still in the shaders, as a count per file. Shrink-only: the scan must find exactly
-    /// this many in each file, so removing one fails this test until its number is lowered here.
-    ///
-    /// The numbers are what the scan found on the tree before any of them was removed: 21 comparisons with
-    /// `nullptr`, which is what a search for that word finds, and 15 in `NeuralQuantization.metal` that use
-    /// the pointer as a truth value (`if (encoderBias)`, `decoderBias ? decoderBias[i] : 0.0f`).
-    static let nullTestsStillInShaders: [String: Int] = [
-        "NeuralQuantization.metal": 15,
-        "OptimizedMatrixOps.metal": 1,
-        "ProductQuantization.metal": 1,
-    ]
-
     func testNoShaderComparesABufferArgumentWithNull() throws {
-        var found: [String: [String]] = [:]
+        var found: [String] = []
         for file in try SourceScan.files(under: "Sources", extension: "metal") {
-            let hits = Self.nullTests(inMasked: file.masked)
-            if !hits.isEmpty { found[file.name] = hits }
+            found += Self.nullTests(inMasked: file.masked).map { "\(file.name), \($0)" }
         }
-        for (name, hits) in found.sorted(by: { $0.key < $1.key }) {
-            let allowed = Self.nullTestsStillInShaders[name] ?? 0
-            XCTAssertEqual(
-                hits.count, allowed,
-                """
-                \(name): \(hits.count) null tests on buffers, \(allowed) recorded. A buffer argument is always \
-                bound; whether it is absent is a flag in the parameter block.
-                \(hits.joined(separator: "\n"))
-                """)
-        }
-        for (name, allowed) in Self.nullTestsStillInShaders where found[name] == nil {
-            XCTFail("\(name): \(allowed) null tests recorded and none found. Take the file out of nullTestsStillInShaders.")
-        }
+        XCTAssertTrue(
+            found.isEmpty,
+            """
+            \(found.count) null tests on buffer arguments. A buffer argument is always bound; whether it is \
+            absent is a flag in the parameter block.
+            \(found.joined(separator: "\n"))
+            """)
     }
 
     func testNullTestScannerFixtures() {

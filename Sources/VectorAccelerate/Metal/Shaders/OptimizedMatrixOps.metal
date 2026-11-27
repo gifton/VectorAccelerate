@@ -238,7 +238,7 @@ kernel void batchMatrixMultiplyFused(
     // layout no caller ever provided, so every multi-row GEMM with the documented N-length
     // bias read past the end of the buffer (VA3-004).
     sum *= alpha;
-    if (bias != nullptr && biasMode != 0) {
+    if (biasMode != 0) {
         sum += (biasMode == 2) ? bias[(ulong)batch * N + col] : bias[col];
     }
 

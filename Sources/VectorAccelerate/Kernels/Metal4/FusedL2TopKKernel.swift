@@ -483,8 +483,8 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
     ///   - dataset: Dataset vectors buffer [numDataset × dimension]
     ///   - outputIndices: Output buffer for selected indices [numQueries × k]
     ///   - outputDistances: Output buffer for distances [numQueries × k], or nil for indices only.
-    ///     The shader declares this buffer, and Metal API validation aborts on a declared buffer that is
-    ///     left unbound, whatever the shader's own null test says. With nil the kernel therefore binds a
+    ///     The shader declares this buffer and writes it on every call, and Metal API validation aborts
+    ///     on a declared buffer that is left unbound. With nil the kernel therefore binds a
     ///     scratch buffer of the same size, allocated for this call
     ///     (`FusedL2TopKRoutePolicyTests.testEncodeWithNilDistancesBindsScratch`, run under
     ///     `MTL_DEBUG_LAYER=1`).
