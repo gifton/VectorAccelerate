@@ -171,6 +171,29 @@ final class FusedRouteCallerTests: XCTestCase {
     // MARK: - IVF
 
     /// Releasing a structure's leases at return lets later pool traffic overwrite its CSR buffers.
+    func testPreparedIndexRejectsMalformedRows() async throws {
+        try await ShippedKernelContexts.forEach { context, library in
+            let pipeline = try await IVFSearchPipeline(context: context,
+                configuration: .init(numCentroids: 1, nprobe: 1, dimension: 64))
+            let row = [Float](repeating: 0, count: 64)
+            let cases: [(String, [[Float]], [[[Float]]], Int)] = [
+                ("short centroid", [[0]], [[row]], 64),
+                ("long centroid", [row + [0]], [[row]], 64),
+                ("short list row", [row], [[[0]]], 64),
+                ("long list row", [row], [[row + [0]]], 64),
+                ("zero dimension", [row], [[row]], 0),
+                ("unsupported dimension", [row], [[row]], 4097),
+            ]
+            for (label, centroids, lists, dimension) in cases {
+                do {
+                    _ = try await pipeline.prepareIndexStructure(centroids: centroids, lists: lists, dimension: dimension)
+                    XCTFail("\(library): accepted \(label)")
+                } catch { XCTAssertTrue(error is IndexError, "\(label): \(error)") }
+            }
+            _ = try await pipeline.prepareIndexStructure(centroids: [row], lists: [[]], dimension: 64)
+        }
+    }
+
     func testPreparedIndexStructureSurvivesPoolTraffic() async throws {
         try await ShippedKernelContexts.forEach { context, library in
             for (dimension, seed) in [(64, UInt64(23)), (769, UInt64(43))] {

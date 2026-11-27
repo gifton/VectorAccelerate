@@ -121,6 +121,23 @@ public final class IVFSearchPipeline: @unchecked Sendable {
             )
         }
 
+        // Validate the logical shape before allocating exact-size GPU storage.
+        // FusedRouteCallerTests.testPreparedIndexRejectsMalformedRows exercises each row family.
+        guard (1...4096).contains(dimension), !centroids.isEmpty,
+              centroids.count <= Int(UInt32.max),
+              centroids.allSatisfy({ $0.count == dimension }),
+              lists.allSatisfy({ $0.allSatisfy { $0.count == dimension } }) else {
+            throw IndexError.invalidInput(message: "IVF rows must match a dimension in 1...4096, with at least one centroid")
+        }
+        var totalVectors = 0
+        for list in lists {
+            guard list.count <= Int(UInt32.max) - totalVectors else {
+                throw IndexError.invalidInput(message: "IVF vector count exceeds UInt32 capacity")
+            }
+            totalVectors += list.count
+        }
+        // UInt32-bounded counts times dimension <=4096 and stride 4 fit in Int on supported 64-bit platforms.
+
         // Flatten centroids
         let flatCentroids = centroids.flatMap { $0 }
         let device = context.device.rawDevice
@@ -130,11 +147,10 @@ public final class IVFSearchPipeline: @unchecked Sendable {
 
         // Build CSR structure for lists
         var listOffsets: [UInt32] = [0]
-        var totalVectors = 0
-
+        var cumulativeVectors: UInt32 = 0
         for list in lists {
-            totalVectors += list.count
-            listOffsets.append(UInt32(totalVectors))
+            cumulativeVectors += UInt32(list.count)
+            listOffsets.append(cumulativeVectors)
         }
 
         // Flatten all list vectors
