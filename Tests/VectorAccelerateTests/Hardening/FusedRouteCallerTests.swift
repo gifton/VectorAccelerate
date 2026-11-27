@@ -115,14 +115,8 @@ struct IVFExactFixture {
     /// The structure on buffers this fixture owns: CSR list offsets, vectors in list order, and each
     /// vector's flat position as its index, the layout `IVFSearchPipeline.prepareIndexStructure` produces.
     ///
-    /// Built here and not with `prepareIndexStructure` because that function, as found while writing these
-    /// tests, takes its four buffers from the context's buffer pool and lets the pool leases end when it
-    /// returns. The pool recycles them at its next acquisition, which is the first thing `search` does, so
-    /// the list-search kernel reads offsets and indices from storage being reused for outputs: indices came
-    /// back as 1065353216, the bit pattern of 1.0. That is a defect of its own, older than and separate
-    /// from the routing work these tests cover, and it was reported to the owner instead of being folded in
-    /// here. The index's own IVF path (`IVFStructure.prepareGPUStructure`) allocates outside the pool, as
-    /// this does.
+    /// Built independently of `prepareIndexStructure` to isolate routing from preparation. Pool ownership
+    /// is covered separately by `testPreparedIndexStructureSurvivesPoolTraffic`.
     func gpuStructure(device: any MTLDevice) throws -> IVFGPUIndexStructure {
         let flatVectors = lists.flatMap { $0 }
         var offsets: [UInt32] = [0]
@@ -175,6 +169,74 @@ struct IVFExactFixture {
 final class FusedRouteCallerTests: XCTestCase {
 
     // MARK: - IVF
+
+    /// Releasing a structure's leases at return lets later pool traffic overwrite its CSR buffers.
+    func testPreparedIndexStructureSurvivesPoolTraffic() async throws {
+        try await ShippedKernelContexts.forEach { context, library in
+            for (dimension, seed) in [(64, UInt64(23)), (769, UInt64(43))] {
+                let fixture = IVFExactFixture(dimension: dimension, seed: seed)
+                for nprobe in [8, 9] {
+                    let pipeline = try await IVFSearchPipeline(context: context, configuration: .init(
+                        numCentroids: fixture.centroids.count, nprobe: nprobe, dimension: dimension))
+                    let structure = try await pipeline.prepareIndexStructure(
+                        centroids: fixture.centroids, lists: fixture.lists, dimension: dimension)
+                    let buffers = [structure.centroids, structure.listVectors, structure.vectorIndices, structure.listOffsets]
+                    let traffic = try await Self.poisonPool(context: context, avoiding: buffers,
+                                                          label: "\(library), dimension \(dimension), nprobe \(nprobe)")
+                    defer { withExtendedLifetime(traffic) {} }
+                    // Do not submit corrupt CSR offsets to the GPU in the failing state.
+                    guard !traffic.contains(where: { token in buffers.contains { $0 === token.buffer } }) else { continue }
+                    let result = try await pipeline.search(queries: fixture.queries, structure: structure, k: 5)
+                    Self.assertIVFResult(result, fixture: fixture, nprobe: nprobe, label: library)
+                }
+            }
+        }
+    }
+
+    /// Dropping a result's leases on return lets another operation overwrite a still-live result.
+    func testSearchResultKeepsItsBuffersOutOfThePool() async throws {
+        try await ShippedKernelContexts.forEach { context, library in
+            for (dimension, seed) in [(64, UInt64(23)), (769, UInt64(43))] {
+                let fixture = IVFExactFixture(dimension: dimension, seed: seed)
+                for nprobe in [8, 9] {
+                    let pipeline = try await IVFSearchPipeline(context: context, configuration: .init(
+                        numCentroids: fixture.centroids.count, nprobe: nprobe, dimension: dimension))
+                    let structure = try fixture.gpuStructure(device: context.device.rawDevice)
+                    let result = try await pipeline.search(queries: fixture.queries, structure: structure, k: 5)
+                    Self.assertIVFResult(result, fixture: fixture, nprobe: nprobe, label: library)
+                    let traffic = try await Self.poisonPool(context: context,
+                        avoiding: [result.indices, result.distances], label: library)
+                    defer { withExtendedLifetime(traffic) {} }
+                    Self.assertIVFResult(result, fixture: fixture, nprobe: nprobe, label: library)
+                }
+            }
+        }
+    }
+
+    private static func poisonPool(
+        context: Metal4Context, avoiding buffers: [any MTLBuffer], label: String
+    ) async throws -> [BufferToken] {
+        var tokens: [BufferToken] = []
+        for buffer in buffers {
+            for _ in 0..<16 {
+                let token = try await context.getBuffer(size: buffer.length)
+                XCTAssertFalse(buffers.contains { $0 === token.buffer }, "\(label): pool recycled live storage")
+                memset(token.buffer.contents(), 0xFF, token.buffer.length)
+                tokens.append(token)
+            }
+        }
+        return tokens
+    }
+
+    private static func assertIVFResult(
+        _ result: IVFSearchResult, fixture: IVFExactFixture, nprobe: Int, label: String
+    ) {
+        let expected = fixture.expected(nprobe: nprobe, k: 5)
+        let slots = fixture.queries.count * 5
+        XCTAssertEqual(KNNBuffers.read(result.indices, as: UInt32.self, count: slots), expected.indices, label)
+        XCTAssertEqual(KNNBuffers.read(result.distances, as: Float.self, count: slots).map(\.bitPattern),
+                       expected.distances.map(\.bitPattern), label)
+    }
 
     /// Runs one IVF search and holds it to the fixture's reference and to the expected coarse route.
     private func assertIVFSearch(

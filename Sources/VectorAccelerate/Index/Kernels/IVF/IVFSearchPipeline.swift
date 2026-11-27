@@ -102,15 +102,8 @@ public final class IVFSearchPipeline: @unchecked Sendable {
 
     /// Prepare GPU buffers for index structure.
     ///
-    /// - Warning: Known defect, found during the consumer port and not fixed yet. The four buffers of the
-    ///   returned structure are taken from the context's buffer pool, and their pool leases end when this
-    ///   function returns. The pool hands the same storage out again at its next acquisition, and `search`
-    ///   acquires its query and output buffers first thing. A search over a structure prepared here can
-    ///   therefore read list offsets and vector indices from storage it is overwriting, and return rows
-    ///   that are not in the index, with no error. Observed with 12 lists and 66 vectors: indices came back
-    ///   as 1065353216, the bit pattern of 1.0. Until it is fixed, build the structure on buffers you own,
-    ///   as `IVFStructure.prepareGPUStructure` does for `AcceleratedVectorIndex`, whose searches are not
-    ///   affected by this.
+    /// The structure owns device allocations outside the reusable pool, as checked by
+    /// `FusedRouteCallerTests.testPreparedIndexStructureSurvivesPoolTraffic`.
     ///
     /// - Parameters:
     ///   - centroids: Centroid vectors [numCentroids × dimension]
@@ -130,9 +123,10 @@ public final class IVFSearchPipeline: @unchecked Sendable {
 
         // Flatten centroids
         let flatCentroids = centroids.flatMap { $0 }
-        let centroidToken = try await context.getBuffer(for: flatCentroids)
-        let centroidBuffer = centroidToken.buffer
-        centroidBuffer.label = "IVFSearchPipeline.centroids"
+        let device = context.device.rawDevice
+        let centroidBuffer = try device.makeBufferChecked(
+            bytes: flatCentroids, length: flatCentroids.count * MemoryLayout<Float>.stride,
+            options: .storageModeShared, label: "IVFSearchPipeline.centroids")
 
         // Build CSR structure for lists
         var listOffsets: [UInt32] = [0]
@@ -162,27 +156,29 @@ public final class IVFSearchPipeline: @unchecked Sendable {
         }
 
         // Create GPU buffers
-        let vectorToken: BufferToken
+        let vectors: any MTLBuffer
         if flatVectors.isEmpty {
-            vectorToken = try await context.getBuffer(size: 4)
+            vectors = try device.makeBufferChecked(length: 4, options: .storageModeShared,
+                                                   label: "IVFSearchPipeline.listVectors")
         } else {
-            vectorToken = try await context.getBuffer(for: flatVectors)
+            vectors = try device.makeBufferChecked(
+                bytes: flatVectors, length: flatVectors.count * MemoryLayout<Float>.stride,
+                options: .storageModeShared, label: "IVFSearchPipeline.listVectors")
         }
-        let vectors = vectorToken.buffer
-        vectors.label = "IVFSearchPipeline.listVectors"
 
-        let indexToken: BufferToken
+        let indices: any MTLBuffer
         if vectorIndices.isEmpty {
-            indexToken = try await context.getBuffer(size: 4)
+            indices = try device.makeBufferChecked(length: 4, options: .storageModeShared,
+                                                   label: "IVFSearchPipeline.vectorIndices")
         } else {
-            indexToken = try await context.getBuffer(for: vectorIndices)
+            indices = try device.makeBufferChecked(
+                bytes: vectorIndices, length: vectorIndices.count * MemoryLayout<UInt32>.stride,
+                options: .storageModeShared, label: "IVFSearchPipeline.vectorIndices")
         }
-        let indices = indexToken.buffer
-        indices.label = "IVFSearchPipeline.vectorIndices"
 
-        let offsetToken = try await context.getBuffer(for: listOffsets)
-        let offsetBuffer = offsetToken.buffer
-        offsetBuffer.label = "IVFSearchPipeline.listOffsets"
+        let offsetBuffer = try device.makeBufferChecked(
+            bytes: listOffsets, length: listOffsets.count * MemoryLayout<UInt32>.stride,
+            options: .storageModeShared, label: "IVFSearchPipeline.listOffsets")
 
         return IVFGPUIndexStructure(
             centroids: centroidBuffer,
@@ -579,7 +575,9 @@ public final class IVFSearchPipeline: @unchecked Sendable {
             k: k,
             executionTime: totalTime,
             phaseTimings: phaseTimings,
-            coarseQuantizationRoute: coarseRoute
+            coarseQuantizationRoute: coarseRoute,
+            indicesLease: outputIndicesToken,
+            distancesLease: outputDistancesToken
         )
     }
 

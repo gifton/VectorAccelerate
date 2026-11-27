@@ -247,13 +247,9 @@ public struct IVFMergeShaderArgs: Sendable {
 
 /// Result from IVF search operation.
 ///
-/// - Warning: Known defect, found by reading during the consumer port and not fixed yet; it has not been
-///   reproduced. `indices` and `distances` are buffers from the context's buffer pool whose leases ended
-///   when `IVFSearchPipeline.search` returned. Read them before anything else acquires a buffer from the
-///   same `Metal4Context`: another task using that context can be handed the same storage and overwrite
-///   it, and the rows read afterwards are then wrong with no error. `AcceleratedVectorIndex` reads them
-///   straight after the search returns, so it is exposed only when its context is shared with concurrent
-///   work.
+/// Retains the pool leases of its two buffers for the result's lifetime
+/// (`FusedRouteCallerTests.testSearchResultKeepsItsBuffersOutOfThePool`).
+/// Keep the result alive while using either buffer; retaining just a buffer does not retain its lease.
 public struct IVFSearchResult: Sendable {
     /// Indices of nearest neighbors [numQueries × k]
     public let indices: any MTLBuffer
@@ -277,6 +273,10 @@ public struct IVFSearchResult: Sendable {
     /// search, otherwise the route `FusedL2TopKKernel.execute` took for it
     /// (`FusedRouteCallerTests.testIVFCoarsePathFollowsTheCapabilityQuery`).
     public let coarseQuantizationRoute: FusedL2TopKRoute
+
+    // Keeping the raw buffers alone would let BufferToken.deinit return their storage to the pool.
+    let indicesLease: BufferToken
+    let distancesLease: BufferToken
 
     /// Extract results for a specific query.
     public func results(for queryIndex: Int) -> [(index: Int, distance: Float)] {
