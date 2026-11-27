@@ -116,9 +116,11 @@ leg() {
   sed -E $'s/\x1b\\[[0-9;]*m//g' "$raw" > "$log" && rm -f "$raw"
 
   # XCTest prints an `Executed` line after every class. Only the one that follows the closing line of
-  # the whole run is the run's result; a run that died has none.
+  # the whole run is the run's result; a run that died has none. XCTest closes the bundle's suite and
+  # then the outermost one, on two lines; either counts, because SwiftPM writes its own warnings into the
+  # same stream and one of them can land in the middle of the other line.
   local result=''
-  if grep -a -q -E "Test Suite '(All tests|Selected tests)' (passed|failed)" "$log"; then
+  if grep -a -q -E "Test Suite '([^']*\.xctest|All tests|Selected tests)' (passed|failed)" "$log"; then
     result=$(grep -a -o -E 'Executed [0-9]+ tests?, with ([0-9]+ tests? skipped and )?[0-9]+ failures? \([0-9]+ unexpected\) in [0-9.]+' "$log" | tail -1)
   fi
   local verdict=PASS
