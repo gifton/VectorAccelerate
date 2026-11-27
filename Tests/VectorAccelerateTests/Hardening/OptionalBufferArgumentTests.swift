@@ -54,6 +54,12 @@ final class OptionalBufferArgumentTests: XCTestCase {
         "L2NormalizationKernel.swift: encodeInPlace(norms)": ("testL2NormalizationWithoutNorms", .passesNil),
         "L2NormalizationKernel.swift: normsBinding(for)":
             ("testL2NormalizationWithoutNorms", .through("encode(into:input:output:norms:parameters:)")),
+        "ParallelReductionKernel.swift: encodeReductionPass(inputIndices)":
+            ("testParallelReductionWithoutIndexBuffers", .through("reduce(_:operation:)")),
+        "ParallelReductionKernel.swift: encodeReductionPass(outputIndices)":
+            ("testParallelReductionWithoutIndexBuffers", .through("reduce(_:operation:)")),
+        "ParallelReductionKernel.swift: blitToShared(indexBuffer)":
+            ("testParallelReductionWithoutIndexBuffers", .through("reduce(_:operation:)")),
         "ScalarQuantizationKernel.swift: channelBindings(scales)":
             ("testScalarQuantizationWithoutPerChannelBuffers", .through("encodeQuantize(into:input:output:scales:zeroPoints:parameters:)")),
         "ScalarQuantizationKernel.swift: channelBindings(zeroPoints)":
@@ -467,6 +473,97 @@ final class OptionalBufferArgumentTests: XCTestCase {
                 XCTAssertTrue(AbsentBufferStandIn.isIntact(kernel.absentNormsBuffer),
                               "\(label): something wrote the stand-in bound in place of a norms buffer")
             }
+        }
+    }
+
+    // MARK: - Parallel reduction
+
+    /// `ParallelReductionKernel` on passes that have no index buffer to read or to write: the first pass of
+    /// every reduction has no input indices, and a reduction that returns no index has no output indices.
+    /// The kernel binds its stand-in for both and tells the shader, so the stand-in is neither read nor
+    /// written.
+    ///
+    /// Besides the abort under `MTL_DEBUG_LAYER=1`, this test fails in any run if the shader reads indices
+    /// from the stand-in (the planted positions come back as garbage) or writes indices into it (the
+    /// stand-in is no longer intact).
+    func testParallelReductionWithoutIndexBuffers() async throws {
+        try await ShippedKernelContexts.forEach { context, library in
+            let kernel = try await ParallelReductionKernel(context: context)
+            let device = context.device.rawDevice
+
+            // (element count, where the one minimum is planted, where the two equal maxima are planted)
+            for (count, minimumAt, maximaAt) in [(70_000, 61_234, [3, 40_000]), (300, 123, [3, 250])] {
+                let label = "\(library), \(count) elements"
+                var values = (0..<count).map { Float(($0 * 7919) % 100) }
+                values[minimumAt] = -5
+                for index in maximaAt { values[index] = 2000 }
+                // Every value is an integer and the total is far below 2^24, so every partial sum is exact
+                // in Float32 and the order of addition cannot change the result.
+                let exactSum = values.reduce(0) { $0 + Int($1) }
+                XCTAssertLessThan(values.reduce(0) { $0 + abs(Int($1)) }, 1 << 24, label)
+
+                let sum = try await kernel.reduce(values, operation: .sum)
+                XCTAssertEqual(sum.value, Float(exactSum), "\(label): sum")
+                XCTAssertNil(sum.index, "\(label): sum has no index")
+                if count == 70_000 {
+                    XCTAssertGreaterThanOrEqual(sum.passes, 2, "\(label): this size is meant to take a pass with input indices")
+                }
+                let minimum = try await kernel.reduce(values, operation: .minimum)
+                XCTAssertEqual(minimum.value, -5, "\(label): minimum")
+                let maximum = try await kernel.reduce(values, operation: .maximum)
+                XCTAssertEqual(maximum.value, 2000, "\(label): maximum")
+
+                let argMin = try await kernel.reduce(values, operation: .argMin)
+                XCTAssertEqual(argMin.value, -5, "\(label): argMin value")
+                XCTAssertEqual(argMin.index, minimumAt, "\(label): argMin index")
+                let argMax = try await kernel.reduce(values, operation: .argMax)
+                XCTAssertEqual(argMax.value, 2000, "\(label): argMax value")
+                XCTAssertEqual(argMax.index, maximaAt.min(), "\(label): argMax index, the smaller of the tie")
+            }
+
+            // One element: no pass runs and the value is read back as it is.
+            let single = try await kernel.reduce([Float(7)], operation: .argMin)
+            XCTAssertEqual(single.value, 7, "\(library): one element")
+            XCTAssertEqual(single.passes, 0, "\(library): one element takes no pass")
+
+            XCTAssertTrue(AbsentBufferStandIn.isIntact(kernel.absentIndicesBuffer),
+                          "\(library): something wrote the stand-in bound in place of an index buffer")
+
+            // A direct dispatch of a later pass with the parameter bytes as a caller wrote them before the
+            // flag had a name: zeros where the padding was, and both index buffers bound. Zero means
+            // "present", so the bound indices are used: the two smallest values tie at indices 30 and 20,
+            // and 20 wins. Positions would have given 1.
+            var raw = [UInt8](repeating: 0, count: 16)
+            raw.withUnsafeMutableBytes { bytes in
+                bytes.storeBytes(of: UInt32(4), toByteOffset: 0, as: UInt32.self)          // num_elements
+                bytes.storeBytes(of: UInt32(1), toByteOffset: 4, as: UInt32.self)          // stride
+                bytes.storeBytes(of: UInt8(4), toByteOffset: 8, as: UInt8.self)            // operation: argMin
+                bytes.storeBytes(of: UInt8(1), toByteOffset: 9, as: UInt8.self)            // return_index
+                // bytes 10 and 11 were padding: zero
+                bytes.storeBytes(of: Float.infinity, toByteOffset: 12, as: Float.self)     // initial_value
+            }
+            let rawParameters = raw
+            let rawValues = try self.buffer([Float(5), 1, 1, 7], device)
+            let rawIndices = try self.buffer([UInt32(40), 30, 20, 10], device)
+            let rawOutValue = try self.buffer([Float(-12345)], device)
+            let rawOutIndex = try self.buffer([UInt32(0xDEAD_BEEF)], device)
+            let shaders = try await context.shaderCompiler.getDefaultLibrary()
+            let function = try XCTUnwrap(shaders.makeFunction(name: "parallel_reduce_kernel"))
+            let pipeline = try await device.makeComputePipelineStateViaDescriptor(function: function)
+            try await context.executeAndWait { _, encoder in
+                encoder.setComputePipelineState(pipeline)
+                encoder.setBuffer(rawValues, offset: 0, index: 0)
+                encoder.setBuffer(rawIndices, offset: 0, index: 1)
+                encoder.setBuffer(rawOutValue, offset: 0, index: 2)
+                encoder.setBuffer(rawOutIndex, offset: 0, index: 3)
+                rawParameters.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: 16, index: 4) }
+                encoder.setThreadgroupMemoryLength(32 * 8, index: 0)
+                encoder.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                                             threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+            }
+            XCTAssertEqual(self.floats(rawOutValue, 1), [1], "\(library): direct dispatch, value")
+            XCTAssertEqual(KNNBuffers.read(rawOutIndex, as: UInt32.self, count: 1), [20],
+                           "\(library): direct dispatch with zero padding and both index buffers")
         }
     }
 }

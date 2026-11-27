@@ -183,8 +183,16 @@ struct ReductionParams {
     uint32_t num_elements;
     uint32_t stride; // Stride=1 assumed in this implementation.
     uint8_t operation;
-    uint8_t return_index; // 1 if ArgMin/ArgMax
-    uint8_t padding[2];
+    // 1 on an ArgMin/ArgMax pass whose output_indices the host will read; the kernel writes indices only
+    // then. On any other pass the host binds its stand-in at that index and leaves this zero.
+    uint8_t return_index;
+    // Nonzero on a pass that has no input indices, which is the first pass of a reduction: an element's
+    // index is then its position, and input_indices (the host's stand-in) is not read. Zero means
+    // input_indices holds the indices. Both index buffers are always bound; the kernel does not test the
+    // pointers. Set by ParallelReductionKernel.encodeReductionPass from the optional it is handed. This
+    // byte was padding, so parameter bytes written with zero there mean "indices present".
+    uint8_t positions_are_indices;
+    uint8_t padding;
     float initial_value;
 };
 
@@ -268,8 +276,8 @@ kernel void parallel_reduce_kernel(
         float val = input_values[i];
         uint idx = i;
         
-        // If performing indexed reduction and input indices are provided (multi-pass), use them.
-        if (params.return_index && input_indices != nullptr) {
+        // On an indexed reduction, a pass after the first takes each element's index from input_indices.
+        if (params.return_index && params.positions_are_indices == 0) {
             idx = input_indices[i];
         }
         
@@ -300,7 +308,7 @@ kernel void parallel_reduce_kernel(
         // Phase 5: Write result
         if (local_id == 0) {
             output_values[group_id] = val.value;
-            if (params.return_index && output_indices != nullptr) {
+            if (params.return_index) {
                 output_indices[group_id] = val.index;
             }
         }

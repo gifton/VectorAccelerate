@@ -85,7 +85,6 @@ final class BufferBindingScanTests: XCTestCase {
         "NeuralQuantization.metal": 15,
         "OptimizedMatrixOps.metal": 1,
         "ProductQuantization.metal": 1,
-        "SearchAndRetrieval.metal": 2,
     ]
 
     func testNoShaderComparesABufferArgumentWithNull() throws {
@@ -231,9 +230,6 @@ final class BufferBindingScanTests: XCTestCase {
 
     /// Optional buffer parameters that no test passes nil for yet. Shrink-only.
     static let notYetExercised: Set<String> = [
-        "ParallelReductionKernel.swift: blitToShared(indexBuffer)",
-        "ParallelReductionKernel.swift: encodeReductionPass(inputIndices)",
-        "ParallelReductionKernel.swift: encodeReductionPass(outputIndices)",
         "WarpOptimizedSelectionKernel.swift: encode(outputValues)",
         "WarpOptimizedSelectionKernel.swift: encodeBatch(outputValues)",
         "WarpOptimizedSelectionKernel.swift: encodeWarp(outputValues)",

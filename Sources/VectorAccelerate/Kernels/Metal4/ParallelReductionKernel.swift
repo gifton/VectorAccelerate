@@ -81,7 +81,10 @@ internal struct Metal4ReductionParams: Sendable {
     var stride: UInt32
     var operation: UInt8
     var returnIndex: UInt8
-    var padding: (UInt8, UInt8) = (0, 0)
+    /// 1 on a pass with no input indices: the shader's `positions_are_indices`. It occupies what was a
+    /// padding byte, so its zero value means "input indices present".
+    var positionsAreIndices: UInt8 = 0
+    var padding: UInt8 = 0
     var initialValue: Float
 }
 
@@ -133,6 +136,14 @@ public final class ParallelReductionKernel: @unchecked Sendable, Metal4Kernel {
 
     private let reductionPipeline: any MTLComputePipelineState
 
+    /// Bound in place of an index buffer a pass does not have: the input indices of a first pass, and the
+    /// output indices of a reduction that returns no index. The shader declares both buffers, and Metal
+    /// API validation aborts the process on a dispatch that leaves a declared buffer unbound. The shader
+    /// neither reads nor writes it: `encodeReductionPass` tells it so in the same place it binds it.
+    /// `OptionalBufferArgumentTests.testParallelReductionWithoutIndexBuffers` reads it back and requires
+    /// it to be intact, which is why it is not private.
+    internal let absentIndicesBuffer: any MTLBuffer
+
     // MARK: - Initialization
 
     /// Create a Metal 4 Parallel Reduction kernel.
@@ -149,6 +160,7 @@ public final class ParallelReductionKernel: @unchecked Sendable, Metal4Kernel {
 
         let device = context.device.rawDevice
         self.reductionPipeline = try await device.makeComputePipelineStateViaDescriptor(function: reduceFunc)
+        self.absentIndicesBuffer = try device.makeAbsentBufferStandIn(label: "ParallelReduction.absentIndices")
 
         // Determine optimal threadgroup size (must be power of 2 and >= 32)
         let maxThreads = reductionPipeline.maxTotalThreadsPerThreadgroup
@@ -197,11 +209,14 @@ public final class ParallelReductionKernel: @unchecked Sendable, Metal4Kernel {
                 throw VectorError.bufferAllocationFailed(size: numGroups * MemoryLayout<Float>.size)
             }
 
+            // An index-returning reduction needs this buffer on every pass. A failed allocation used to
+            // leave it nil, and the next pass then reported positions within the pass as indices.
             var outputIndices: (any MTLBuffer)? = nil
             if operation.returnsIndex {
-                outputIndices = device.makeBuffer(
+                outputIndices = try device.makeBufferChecked(
                     length: numGroups * MemoryLayout<UInt32>.size,
-                    options: .storageModePrivate
+                    options: .storageModePrivate,
+                    label: "ParallelReduction.indices"
                 )
             }
 
@@ -359,18 +374,22 @@ public final class ParallelReductionKernel: @unchecked Sendable, Metal4Kernel {
             encoder.setComputePipelineState(reductionPipeline)
             encoder.label = "ReductionPass (count=\(count))"
 
+            // Each binding and the flag that describes it come from the one optional, here and nowhere
+            // else. Without input indices the shader takes positions; without output indices it writes
+            // none. The stand-in is bound for whichever is missing and is neither read nor written.
             var params = Metal4ReductionParams(
                 numElements: UInt32(count),
                 stride: 1,
                 operation: operation.rawValue,
-                returnIndex: operation.returnsIndex ? 1 : 0,
+                returnIndex: (operation.returnsIndex && outputIndices != nil) ? 1 : 0,
+                positionsAreIndices: inputIndices == nil ? 1 : 0,
                 initialValue: operation.initialValue
             )
 
             encoder.setBuffer(inputValues, offset: 0, index: 0)
-            encoder.setBuffer(inputIndices, offset: 0, index: 1)
+            encoder.setBuffer(inputIndices ?? absentIndicesBuffer, offset: 0, index: 1)
             encoder.setBuffer(outputValues, offset: 0, index: 2)
-            encoder.setBuffer(outputIndices, offset: 0, index: 3)
+            encoder.setBuffer(outputIndices ?? absentIndicesBuffer, offset: 0, index: 3)
             encoder.setBytes(&params, length: MemoryLayout<Metal4ReductionParams>.stride, index: 4)
 
             // Shared memory for indexed values
