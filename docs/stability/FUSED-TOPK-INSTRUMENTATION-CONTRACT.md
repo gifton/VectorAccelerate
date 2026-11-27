@@ -151,6 +151,13 @@ on the library the build loads, no longer aborts under those variables either.
 
 The previously recorded unary elementwise `input_b` binding failure remains open.
 
+**Follow-up, 26 November 2026:** that unary binding debt is now closed by the guarded
+stand-in in `ElementwiseKernel`. `OptionalBufferArgumentTests.testElementwiseWithoutASecondOperand`
+checks nil and present operands, including raw zero-padding compatibility, on every shipped
+library. `ValidationRelaunchTests` runs the binding regression under API validation from the
+default suite. See [the validation contract](METAL-VALIDATION-CONTRACT.md); the statement above
+records the earlier checkpoint.
+
 Evidence: `/private/tmp/va-fused-instrumentation/2026-09-14/` contains baseline/fixed
 probes, minimal-array matrix, red/green tests, paired benchmark, independent reviews,
 scoped validation logs and normal final gates. Temporary evidence is local; this contract,

@@ -18,6 +18,22 @@ slices 1–35) and `docs/audits/AUDIT-2.md` (findings VA2-001…013). Read them 
 
 ## Current addendum — 2026-09-14
 
+**Follow-up — 26 November 2026, consumer-port batch 2 (brief item 3.2):** the unary
+elementwise `input_b` missing-binding debt recorded throughout this historical handoff is
+closed. `OptionalBufferArgumentTests.testElementwiseWithoutASecondOperand` checks the
+guarded binding on every shipped library, and `ValidationRelaunchTests` repeats it under
+API validation from the ordinary suite. The same batch covers the other optional-buffer
+families and shader null tests, streaming query-count bindings and encoder ownership,
+checked fused allocations, and the shader-only pipeline-creation workaround. IVF
+structures now own allocations outside the pool and search results retain their leases
+(`FusedRouteCallerTests` pool-traffic regressions). Context encode closures are synchronous,
+with bounded 256-operation stress tests in `ContextSubmissionTests`. See
+[the validation contract](../stability/METAL-VALIDATION-CONTRACT.md) and
+[the submission contract](../stability/COMMAND-BUFFER-SUBMISSION-CONTRACT.md).
+The ten statistics aborts under both validation layers remain deferred; the earlier
+1,024/1,536-dimensional IVF discrepancy remains unexplained, despite passing current
+regressions. Earlier checkpoint text below is retained as historical evidence.
+
 **Slice 9 completed: VA3-015 is FIXED.** Correlation finalization now avoids fast-math
 variance-product overflow/underflow and divides by the smaller finite norm first so tiny
 representable correlations survive. Histogram finite-value gates and LSE/softmax infinity

@@ -10,11 +10,15 @@ that runs the suite under them, and what is still known to fail.
 
 ## Status
 
-The job exists and the rules are **not yet met**: the baseline below is what the job reports for the
-bindings. Each later commit of the same work updates this section.
+The optional-buffer repairs, allocation checks and pipeline workaround are implemented. The
+coverage table has 23 optional-buffer parameters, exercised by nine behavioural tests on every
+shipped library. The old baseline below is retained as the reproduction record; final whole-suite
+gate totals are recorded with the batch execution report.
 
-Met so far: every pipeline is built through an entry that survives shader validation on its own, and
-under `MTL_SHADER_VALIDATION=1` alone the whole suite passes (see the last section).
+The ten `computeBasicStatistics` tests still abort with both layers enabled because instrumented
+static threadgroup storage exceeds the device limit. This is an explicit deferral, not a claim of
+unconditional validation compatibility. Shader validation alone passes those tests on the tested
+system. See Known aborts and the baseline below.
 
 ## What the layers do
 
@@ -38,12 +42,54 @@ itself.
 
 1. **Every buffer a shader declares is bound on every dispatch.** An optional Swift parameter does
    not make the shader's argument optional. When the caller passes nil the host binds something: a
-   small zero buffer for an input, and for an output either a scratch buffer of the full size or a
+   small persistent stand-in for an input, and for an output either a scratch buffer of the full size or a
    dummy that the shader is told not to write.
 2. **No shader compares a buffer argument with `nullptr`.** Whether a buffer is absent is a flag in
    the kernel's parameter block, where zero means present.
 3. **A flag that says a buffer is absent, and the buffer that is bound in its place, come from one
    optional in the function that binds.** Nothing else sets the flag.
+
+`AbsentBufferStandIn` is 16 shared bytes of poison (each word `0x7FFF7F7F`), not zeros.
+An incorrect read becomes visible in the numerical tests; an incorrect write changes the output
+canary. The host clears the write flag when binding it as an unused output. Existing batch-matrix
+bias bindings retain their own zero buffer. Three parameter structs reuse padding for absence
+flags, with zero meaning present; shader argument lists and buffer indices are unchanged.
+
+## Coverage and related repairs
+
+The following names are methods of `OptionalBufferArgumentTests`. `BufferBindingScanTests`
+checks that every optional-buffer parameter has a table entry and that shader arguments are not
+tested for null (including pointer truth-value forms).
+
+| Family | Nil route and regression |
+|---|---|
+| Fused Top-K | Full-size distances scratch; `testFusedTopKWithoutDistances` |
+| Batch matrix | Bound bias with disabled mode; `testBatchMatrixWithoutBias` |
+| UMAP | Supplied/generated targets; `testUMAPEpochWithoutRandomTargets` |
+| K-means | Generated centroids; `testKMeansFitWithoutInitialCentroids` |
+| Elementwise | Poison operand plus absence flag; `testElementwiseWithoutASecondOperand` |
+| Scalar quantization | Poison scales/zero points plus absence bits; `testScalarQuantizationWithoutPerChannelBuffers` |
+| L2 normalization | Guarded norms output; `testL2NormalizationWithoutNorms` |
+| Parallel reduction | First-pass indices and unused output explicitly bound; `testParallelReductionWithoutIndexBuffers` |
+| Warp/batch selection | Full-size values scratch; `testSelectionWithoutValues` |
+
+`StreamingTopKBindingTests` checks K and query count as separate bindings on initialization and
+finalization. Before the repair, its ordinary reference run returned indices `[0, 0, 0, 0]` and
+distances `[0, 0, 0, 0]` for each query. The corrected binding exposed a second failure: finalization
+ended the context's encoder itself. It now uses separate context-owned blit and compute passes.
+The API remains deprecated.
+
+All allocations in `FusedL2TopKKernel` use checked helpers. The four device-limit refusals in
+`FusedL2TopKRoutePolicyTests` run under API validation; `BufferAllocationScanTests` prevents the
+unchecked-allocation list from growing. This is not a claim that all legacy allocations elsewhere
+in the package have been migrated.
+
+`FusedRouteCallerTests.testPreparedIndexStructureSurvivesPoolTraffic` and
+`testSearchResultKeepsItsBuffersOutOfThePool` pin IVF ownership with competing allocations and
+poison. A result retains its leases; a raw `MTLBuffer` reference alone does not retain the result's
+lease, so callers must keep the result alive while using its buffers. Context queue exhaustion and
+the synchronous encode-closure source change are covered in
+[the submission contract](COMMAND-BUFFER-SUBMISSION-CONTRACT.md).
 
 ## The job
 
@@ -58,6 +104,16 @@ compilation of the shader sources, which is the third library route. `<out-dir>/
 for every leg the commit and the number of uncommitted paths, the command, the load average before
 and after, the exit status, XCTest's own totals, the failed and skipped tests, and a verdict. The
 script's exit status is 0 only when every leg passed.
+
+An ordinary test run also executes
+`ValidationRelaunchTests.testValidationOnlyTestsSurviveAPIValidationInAChildProcess`: it launches
+the nine coverage-table tests, both streaming classes and the four device-limit tests in a child
+with API validation enabled. A 120-second deadline bounds hangs and the failure includes the last
+started test and child diagnostics. `testEverySelectorResolves` checks XCTest's discovered names.
+The relaunch skips when a layer is already enabled, when
+`VECTORACCELERATE_SKIP_VALIDATION_RELAUNCH` is set, or on a runner that cannot launch an XCTest
+child (currently supported on macOS). The local job is still required for shader validation and
+all build/library combinations.
 
 A leg that hits a violation stops there, and the summary says which test it died in. To find every
 test that dies, run the survey tool on the built bundle. It runs each test class in its own process
@@ -107,6 +163,11 @@ ones above. The other ten are one kernel:
 That kernel declares `threadgroup StatsAggregate sharedStats[1024]`, 28,672 bytes, which shader
 validation doubles past the device's limit. It is not an unbound buffer and it is not fixed by this
 work; its ten tests are the known-aborts list.
+
+The proposed follow-up is a 512-lane cap (14,336 static bytes, 28,672 instrumented), coordinated
+across shader storage, host geometry and raw-dispatch tests, with a throughput comparison. It is
+not implemented or qualified here. Filtered gate runs skip the listed aborts without surveying
+them; only whole-suite gate legs verify the known-abort outcomes.
 
 ## Shader validation on its own
 

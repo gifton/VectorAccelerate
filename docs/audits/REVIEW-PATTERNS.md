@@ -423,3 +423,36 @@ discover a new masking pattern append it here (name / mechanism / tell / inciden
 - **Review extension:** state in the test where it bites, keep its class in the
   validation legs, and do not count a default-gate pass as evidence for the guard. The
   class closes when the default gate itself runs these dispatches under validation.
+
+
+## 32. A retained GPU object is not a retained pool lease
+
+**Mechanism:** a result keeps an MTLBuffer alive but drops its BufferToken. The pool can
+lend that same live object to another operation; reference counting prevents deallocation,
+not reuse or overwrite.
+
+**Tell:** a function extracts a buffer from a local token and returns only the buffer.
+Audit every lifetime boundary, including prepared structures and returned search results.
+
+**Incident:** consumer-port batch 2, IVFSearchPipeline.prepareIndexStructure and search.
+Both regressions failed when competing allocations reused and poisoned live buffers.
+FusedRouteCallerTests.testPreparedIndexStructureSurvivesPoolTraffic and
+.testSearchResultKeepsItsBuffersOutOfThePool retain the owner, assert no identity reuse,
+and verify exact results after pool traffic.
+
+## 33. An async closure can hold a finite resource while yielding its owner
+
+**Mechanism:** an actor creates an uncommitted Metal command buffer, awaits an encode
+closure, and must regain the actor to submit. More callers than available queue slots
+leave one blocking inside makeCommandBuffer while earlier callers need that actor to
+commit. Work below the queue capacity masks the cycle.
+
+**Tell:** resource acquisition on an actor followed by a suspension before the action that
+allows independent progress. Retaining a completed object is a separate question from
+reserving a not-yet-submitted slot.
+
+**Incident:** consumer-port batch 2, Metal4Context.execute/executeAndWait. The standalone
+command-queue-slots probe finished at 64 async operations but stalled at 65; synchronous
+encoding finished through 200. ContextSubmissionTests uses a bounded child with 256
+operations, exact results, throws, cancellation and recovery, plus a lexical suspension
+scan. The scan does not follow aliases or ownership transferred to arbitrary helpers.
