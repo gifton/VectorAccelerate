@@ -1,0 +1,22 @@
+# Tests that are known not to survive a Metal validation layer, and why.
+#
+#   environment | Class/test | outcome | text the message contains
+#
+# `environment` is one of the names Scripts/run_validation_gate.sh gives its legs: api, shader, both.
+# A leg skips the tests listed for its environment and then runs exactly those on their own; each must
+# still end as recorded here. A listed test that passes fails the leg, so an entry cannot outlive its
+# reason. This list only shrinks: a new abort is a defect to fix, not a line to add.
+#
+# computeBasicStatistics keeps `threadgroup StatsAggregate sharedStats[1024]`, 28,672 bytes of static
+# threadgroup memory. Shader validation doubles that, past the device's limit. Not an unbound buffer.
+# See docs/stability/METAL-VALIDATION-CONTRACT.md.
+both | KernelConsumerTests/testStatisticsComputation | ABORT | computeBasicStatistics): total used threadgroupMemoryLength
+both | LatentReductionGeometryTests/testBasicStatisticsKernelAcrossThreadgroupWidths | ABORT | computeBasicStatistics): total used threadgroupMemoryLength
+both | NaNReductionPolicyTests/testPublicBasicStatisticsPropagatesNaNIncludingSingleton | ABORT | computeBasicStatistics): total used threadgroupMemoryLength
+both | NaNReductionPolicyTests/testStatisticsFiniteAndEmptyKernelControls | ABORT | computeBasicStatistics): total used threadgroupMemoryLength
+both | NaNReductionPolicyTests/testStatisticsNaNPropagatesThroughEveryAggregateButCount | ABORT | computeBasicStatistics): total used threadgroupMemoryLength
+both | StatisticsKernelTests/testBasicStatistics | ABORT | computeBasicStatistics): total used threadgroupMemoryLength
+both | StatisticsKernelTests/testBatchStatistics | ABORT | computeBasicStatistics): total used threadgroupMemoryLength
+both | StatisticsKernelTests/testComprehensiveStatistics | ABORT | computeBasicStatistics): total used threadgroupMemoryLength
+both | StatisticsKernelTests/testNaNInputPropagates | ABORT | computeBasicStatistics): total used threadgroupMemoryLength
+both | StatisticsKernelTests/testVariance | ABORT | computeBasicStatistics): total used threadgroupMemoryLength
