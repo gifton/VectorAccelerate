@@ -123,7 +123,8 @@ leg() {
   env $assignments $command > "$raw" 2>&1
   local code=$?
   local wall=$(( SECONDS - began ))
-  sed -E $'s/\x1b\\[[0-9;]*m//g' "$raw" > "$log" && rm -f "$raw"
+  # Interleaved stdout/stderr may split UTF-8; test_log_cleanup_preserves_invalid_utf8_transcripts.
+  LC_ALL=C sed -E $'s/\x1b\\[[0-9;]*m//g' "$raw" > "$log" && rm -f "$raw"
 
   # XCTest prints an `Executed` line after every class. Only the one that follows the closing line of
   # the whole run is the run's result; a run that died has none. XCTest closes the bundle's suite and

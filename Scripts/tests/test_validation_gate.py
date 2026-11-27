@@ -40,6 +40,21 @@ echo "Executed ${FAKE_TEST_COUNT-1} tests, with 0 failures (0 unexpected) in 0.0
         self.env["FAKE_TEST_COUNT"] = "0"
         self.assertNotEqual(self.run_gate("--builds", "sb-debug", "--envs", "normal").returncode, 0)
 
+    def test_log_cleanup_preserves_invalid_utf8_transcripts(self):
+        # SwiftPM stderr can split a multibyte stdout character. The gate still needs the rest of the log.
+        (self.bin / "swift").write_text("""#!/bin/sh
+printf '\\033[31mbefore\\033[0m\\n\\342warning\\nafter\\n'
+echo "Test Suite 'Selected tests' passed"
+echo "Executed 1 tests, with 0 failures (0 unexpected) in 0.01"
+""")
+        self.env["LC_ALL"] = "en_US.UTF-8"
+        result = self.run_gate("--builds", "sb-debug", "--envs", "normal")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        log = (self.root / "out" / "sb-debug.normal.log").read_bytes()
+        self.assertIn(b"before\n\xe2warning\nafter\n", log)
+        self.assertNotIn(b"\x1b[", log)
+        self.assertFalse((self.root / "out" / "sb-debug.normal.raw.log").exists())
+
     def test_leg_environment_is_explicit(self):
         self.env.update(MTL_DEBUG_LAYER="1", MTL_SHADER_VALIDATION="1", MTL_DEBUG_LAYER_ERROR_MODE="nslog")
         result = self.run_gate("--builds", "sb-debug")

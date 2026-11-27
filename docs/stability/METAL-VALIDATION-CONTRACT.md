@@ -224,6 +224,9 @@ through a real kernel, and the negative/first/last/upper boundaries of all three
 accessors. The phantom-name scanner no longer has an exception for vectorMultiply.
 
 `Scripts/tests/test_validation_gate.py` exercises unknown/empty leg labels, inherited
-validation settings, zero executed tests, empty survey selection and survey environment
-isolation. The gate and survey clear inherited validation-layer settings (including the
-API layer's diagnostic-only error mode) before applying their explicit settings.
+validation settings, zero executed tests, empty survey selection, survey environment
+isolation, and interleaved non-UTF-8 transcripts. The gate and survey clear inherited
+validation-layer settings (including the API layer's diagnostic-only error mode) before
+applying their explicit settings. ANSI cleanup runs in the byte locale;
+`test_log_cleanup_preserves_invalid_utf8_transcripts` checks that a split UTF-8 character
+does not truncate the remaining log.
