@@ -34,7 +34,13 @@ struct ElementwiseParams {
     // Intrinsic selection only: zero uses ordinary operators/intrinsics, nonzero
     // uses fast:: for the cases below. Zero does not disable library fast math.
     uint8_t use_fast_math;
-    uint8_t padding[2];
+    // Nonzero when the host has no second operand and has bound its own stand-in buffer at that index:
+    // the kernels then take `scalar_value` and never read the buffer. Zero means the buffer is the
+    // operand. A buffer is always bound; the kernels do not test the pointer. Set by
+    // ElementwiseKernel.encode and encodeInPlace, from the optional they are handed. This byte was padding,
+    // so parameter bytes written with zeros there mean "present".
+    uint8_t operand_absent;
+    uint8_t padding;
 };
 
 // Helper function to execute the operation
@@ -88,8 +94,9 @@ kernel void elementwise_operation_kernel(
     float a = input_a[idx_a];
     float b;
 
-    // Determine 'b'. If input_b is provided (binary), use it; otherwise use scalar (scalar/unary).
-    if (input_b != nullptr) {
+    // Determine 'b': the second operand's element when there is one (binary), otherwise the scalar
+    // (scalar and unary operations).
+    if (params.operand_absent == 0) {
         const ulong idx_b = (ulong)tid * params.stride_b;
         b = input_b[idx_b];
     } else {
@@ -111,7 +118,7 @@ kernel void elementwise_inplace_kernel(
     float a = data[idx_a];
     float b;
 
-    if (operand != nullptr) {
+    if (params.operand_absent == 0) {
         const ulong idx_b = (ulong)tid * params.stride_b;
         b = operand[idx_b];
     } else {

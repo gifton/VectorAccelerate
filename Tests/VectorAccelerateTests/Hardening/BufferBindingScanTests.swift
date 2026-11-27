@@ -82,7 +82,7 @@ final class BufferBindingScanTests: XCTestCase {
     /// the pointer as a truth value (`if (encoderBias)`, `decoderBias ? decoderBias[i] : 0.0f`).
     static let nullTestsStillInShaders: [String: Int] = [
         "AdvancedTopK.metal": 10,
-        "DataTransformations.metal": 4,
+        "DataTransformations.metal": 2,
         "L2Normalization.metal": 3,
         "NeuralQuantization.metal": 15,
         "OptimizedMatrixOps.metal": 1,
@@ -233,9 +233,6 @@ final class BufferBindingScanTests: XCTestCase {
 
     /// Optional buffer parameters that no test passes nil for yet. Shrink-only.
     static let notYetExercised: Set<String> = [
-        "ElementwiseKernel.swift: encode(inputB)",
-        "ElementwiseKernel.swift: encodeInPlace(operand)",
-        "ElementwiseKernel.swift: execute(inputB)",
         "L2NormalizationKernel.swift: encode(norms)",
         "L2NormalizationKernel.swift: encodeInPlace(norms)",
         "ParallelReductionKernel.swift: blitToShared(indexBuffer)",

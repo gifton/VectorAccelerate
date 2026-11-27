@@ -129,8 +129,14 @@ public struct ElementwiseParameters: Sendable {
     /// Nonzero selects the explicit fast branch. The two branches may compile to
     /// identical instructions; no accuracy or speed difference is guaranteed.
     public let useFastMath: UInt8
+    /// 1 when no second-operand buffer is given and the scalar stands in for it, 0 when the buffer is the
+    /// operand: the shader's `operand_absent`. `ElementwiseKernel.encode` and `encodeInPlace` set it, from
+    /// the optional they are handed, and nothing else does. It occupies what was a padding byte, so its
+    /// zero value means "present" (`OptionalBufferArgumentTests.testElementwiseWithoutASecondOperand`
+    /// dispatches the shader with zeroed padding and a bound buffer).
+    internal fileprivate(set) var operandAbsent: UInt8 = 0
     /// Padding for alignment
-    private let padding: (UInt8, UInt8) = (0, 0)
+    private let padding: UInt8 = 0
 
     public init(
         numElements: Int,
@@ -246,6 +252,11 @@ public final class ElementwiseKernel: @unchecked Sendable, Metal4Kernel, Fusible
     private let pipelineOutOfPlace: any MTLComputePipelineState
     private let pipelineInPlace: any MTLComputePipelineState
 
+    /// Bound in place of a second operand when the caller passes none. Both shaders declare that buffer,
+    /// and Metal API validation aborts the process on a dispatch that leaves a declared buffer unbound.
+    /// The shaders never read it: `operandAbsent` tells them to take the scalar.
+    private let absentOperandBuffer: any MTLBuffer
+
     // MARK: - Initialization
 
     /// Create a Metal 4 Elementwise kernel.
@@ -264,6 +275,8 @@ public final class ElementwiseKernel: @unchecked Sendable, Metal4Kernel, Fusible
         let device = context.device.rawDevice
         self.pipelineOutOfPlace = try await device.makeComputePipelineStateViaDescriptor(function: outOfPlaceFunc)
         self.pipelineInPlace = try await device.makeComputePipelineStateViaDescriptor(function: inPlaceFunc)
+        self.absentOperandBuffer = try device.makeBufferChecked(
+            length: MemoryLayout<Float>.size, options: .storageModeShared, label: "Elementwise.absentOperand")
     }
 
     // MARK: - Warm Up
@@ -275,6 +288,10 @@ public final class ElementwiseKernel: @unchecked Sendable, Metal4Kernel, Fusible
     // MARK: - Encode API (Out-of-Place)
 
     /// Encode elementwise operation into an existing encoder.
+    ///
+    /// With `inputB` nil the kernel binds its own stand-in at that index and the shader takes the scalar of
+    /// `parameters`: for a scalar or unary operation that is the operation, and for a binary operation it
+    /// is 0 in place of every element of the missing operand.
     @discardableResult
     public func encode(
         into encoder: any MTLComputeCommandEncoder,
@@ -286,11 +303,20 @@ public final class ElementwiseKernel: @unchecked Sendable, Metal4Kernel, Fusible
         encoder.setComputePipelineState(pipelineOutOfPlace)
         encoder.label = "Elementwise (op=\(parameters.operation))"
 
-        encoder.setBuffer(inputA, offset: 0, index: 0)
-        encoder.setBuffer(inputB, offset: 0, index: 1)
-        encoder.setBuffer(output, offset: 0, index: 2)
-
+        // The flag and the binding come from this one optional.
         var params = parameters
+        let operandBinding: any MTLBuffer
+        if let inputB {
+            operandBinding = inputB
+            params.operandAbsent = 0
+        } else {
+            operandBinding = absentOperandBuffer
+            params.operandAbsent = 1
+        }
+
+        encoder.setBuffer(inputA, offset: 0, index: 0)
+        encoder.setBuffer(operandBinding, offset: 0, index: 1)
+        encoder.setBuffer(output, offset: 0, index: 2)
         encoder.setBytes(&params, length: MemoryLayout<ElementwiseParameters>.stride, index: 3)
 
         let config = Metal4ThreadConfiguration.linear(
@@ -310,6 +336,8 @@ public final class ElementwiseKernel: @unchecked Sendable, Metal4Kernel, Fusible
     // MARK: - Encode API (In-Place)
 
     /// Encode in-place elementwise operation into an existing encoder.
+    ///
+    /// With `operand` nil the kernel binds its own stand-in and the shader takes the scalar, as in `encode`.
     @discardableResult
     public func encodeInPlace(
         into encoder: any MTLComputeCommandEncoder,
@@ -320,10 +348,19 @@ public final class ElementwiseKernel: @unchecked Sendable, Metal4Kernel, Fusible
         encoder.setComputePipelineState(pipelineInPlace)
         encoder.label = "ElementwiseInPlace (op=\(parameters.operation))"
 
-        encoder.setBuffer(data, offset: 0, index: 0)
-        encoder.setBuffer(operand, offset: 0, index: 1)
-
+        // The flag and the binding come from this one optional.
         var params = parameters
+        let operandBinding: any MTLBuffer
+        if let operand {
+            operandBinding = operand
+            params.operandAbsent = 0
+        } else {
+            operandBinding = absentOperandBuffer
+            params.operandAbsent = 1
+        }
+
+        encoder.setBuffer(data, offset: 0, index: 0)
+        encoder.setBuffer(operandBinding, offset: 0, index: 1)
         encoder.setBytes(&params, length: MemoryLayout<ElementwiseParameters>.stride, index: 2)
 
         let config = Metal4ThreadConfiguration.linear(
