@@ -124,7 +124,7 @@ let scalar = try await ScalarQuantKernel(context: context)
 - **Metal Toolchain** component on the build host, needed to compile the shaders: `xcodebuild -downloadComponent MetalToolchain`
 
 ### Dependencies
-- **VectorCore 0.3.3+**: The foundational vector mathematics package, including NaN-last CPU Top-K selection
+- **VectorCore 0.4.0-alpha.1, pinned exactly**: The foundational vector mathematics package, including NaN-last CPU Top-K selection. An alpha may change API between tags, so VectorAccelerate requires this one tag (`exact: "0.4.0-alpha.1"`); the requirement moves to VectorCore 0.4.0 once that is released
 
 ### Products
 - **VectorAccelerate**: Core GPU acceleration library
@@ -309,7 +309,9 @@ Add VectorAccelerate to your `Package.swift`:
 ```swift
 dependencies: [
     .package(url: "https://github.com/gifton/VectorAccelerate.git", from: "0.6.0"),
-    .package(url: "https://github.com/gifton/VectorCore.git", from: "0.3.3")
+    // VectorAccelerate pins VectorCore exactly while VectorCore 0.4.0 is in alpha;
+    // this requirement moves to VectorCore 0.4.0 once that is released.
+    .package(url: "https://github.com/gifton/VectorCore.git", exact: "0.4.0-alpha.1")
 ],
 targets: [
     .target(
