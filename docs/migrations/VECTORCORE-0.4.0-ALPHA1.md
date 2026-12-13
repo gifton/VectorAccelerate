@@ -31,11 +31,11 @@ Commits on the branch after the plan commit `310bff4`: `92ffafa` (pin) and `5b39
 
 | Item | Value |
 |---|---|
-| Host | `mac.lan`, Apple M3 Max (`sysctl -n machdep.cpu.brand_string`) |
+| Host | Apple M3 Max (`sysctl -n machdep.cpu.brand_string`) |
 | macOS | ProductName macOS, ProductVersion 27.0.1, BuildVersion 26A434 (`sw_vers`) |
 | Xcode | Xcode 27.2, Build version 27B52 (`xcodebuild -version`) |
 | Swift | swift-driver version: 1.168.6 Apple Swift version 6.4.2 (swiftlang-6.4.2.1.9 clang-2100.4.1.1), Target: arm64-apple-macosx27.0.0 (`swift --version`) |
-| Metal Toolchain | present: `xcrun -f metal` printed `/var/run/com.apple.security.cryptexd/mnt/com.apple.MobileAsset.MetalToolchain-v27.2.47.0.O9H9X8/Metal.xctoolchain/usr/bin/metal` |
+| Metal Toolchain | present: `xcrun -f metal` printed a path inside the mounted Metal Toolchain component, version 27.2.47.0 |
 
 Another job was using the GPU lightly on this machine while the suites ran. No test failed in any run, so no re-run was needed.
 

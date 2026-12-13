@@ -8,7 +8,7 @@
 
 **Tech Stack:** Swift 6.4.2 (Xcode 27.2, build 27B52), SwiftPM, Metal 4, XCTest and Swift Testing.
 
-**Spec:** `/Users/goftin/dev/projects/GournalV2/SwiftTopics/.worktrees/foundation-port/docs/superpowers/specs/2026-11-10-foundation-port-design.md` — Part B. Read "Constraints" and "Anti-goals" too.
+**Spec:** the SwiftTopics foundation-port design, `docs/superpowers/specs/2026-11-10-foundation-port-design.md` in a local SwiftTopics worktree — Part B. Read "Constraints" and "Anti-goals" too.
 
 ## Global Constraints
 
@@ -19,7 +19,7 @@
 - Built with Xcode 27.2 / Swift 6.4.2. Release is part of acceptance. Do not suppress optimisation or weaken the compiler canary.
 - No `inout` handoff of a borrowed pointer, buffer descriptor, span or pointer-bearing wrapper to a mutating helper, including through callbacks.
 - A test that is changed, skipped or re-baselined is listed with its reason. A claim names the test that exercises it.
-- Do not modify the VectorCore checkout at `/Users/goftin/dev/projects/VectorCore-archive/VectorCore-fixes-2026-10-27-84798d3`. Read it only.
+- Do not modify the local VectorCore checkout named for the 27 October fixes at `84798d3`. Read it only.
 
 ## Review Focus
 
@@ -42,7 +42,7 @@
 - [ ] **Step 1: Create the worktree** (via superpowers:using-git-worktrees)
 
 ```bash
-cd /Users/goftin/dev/gsuite/VSK/future/VectorAccelerate
+cd <the VectorAccelerate checkout>
 git fetch origin
 git worktree add .worktrees/vectorcore-alpha1 -b gifton/vectorcore-0.4.0-alpha1 gifton/shipped-metallib
 cd .worktrees/vectorcore-alpha1

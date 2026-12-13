@@ -10,12 +10,12 @@ and unreleased; nothing here moves the manifest floor.
 | VectorAccelerate (this worktree) | base `853052d28f215b3ab02972a3fa7a57d5d2a1f873` on `gifton/metal-hardening-checkpoint`; work on branch `gifton/vectorcore-0.4.0-prep` in `.worktrees/vectorcore-0.4.0-prep` | the hardening checkpoint plus the 0.4.0 preparation below |
 | VectorCore candidate | `379e610f4365e820454c8c5328c4f87dfaa2031b` (`codex/audit-top-six-2026-10-27`, `v0.3.3-29-g379e610`) | tested implementation `73d6a5bcd4fa1063e39d467284638b2812a84e7d` plus documentation; `VectorCoreVersion` still reports `0.3.3` (upgrade row LM-02) |
 | VectorCore baseline | tag `v0.3.3`, `fca4b602383589c46b627d8a0de2b6b2a68cd07d` | what `Package.resolved` pins and what the baseline runs used |
-| VectorCore checkout read | `/Users/goftin/dev/projects/VectorCore-fixes-2026-10-27-84798d3` | HEAD is the candidate; `git status` clean before and after this work; not modified |
+| VectorCore checkout read | a local VectorCore checkout (its directory named for the 27 October fixes at `84798d3`) | HEAD is the candidate; `git status` clean before and after this work; not modified |
 
 ### Dependency override (isolated, local)
 
 ```
-swift package edit VectorCore --path /Users/goftin/dev/projects/VectorCore-fixes-2026-10-27-84798d3
+swift package edit VectorCore --path <local VectorCore checkout at the candidate>
 ```
 
 This symlinks `Packages/VectorCore` (gitignored) to the checkout and marks the dependency `edited` in
@@ -366,8 +366,8 @@ dependency from `Package.resolved`.
 
 ## 9. Compiler finding VC-C001: VectorAccelerate exposure review (2026-10-30, evening)
 
-VectorCore's compiler investigation (`/Users/goftin/dev/projects/VectorCore-compiler-investigation-2026-10-30-evidence`,
-`REPORT.md`, `FINDINGS.md`) confirmed that Apple Swift 6.4.2 and 6.2 miscompile one shape at -O, -Osize and
+VectorCore's compiler investigation (its local evidence folder of 2026-10-30,
+`REPORT.md` and `FINDINGS.md`) confirmed that Apple Swift 6.4.2 and 6.2 miscompile one shape at -O, -Osize and
 -O with WMO: an array literal held in a local, a `withUnsafeMutableBufferPointer` borrow whose closure hands the
 buffer to an out-of-line writer `inout`, then an element read, after or inside the borrow. RedundantLoadElimination
 forwards the literal across the write. By-value writers and non-literal initializers keep the store. Core's Release
