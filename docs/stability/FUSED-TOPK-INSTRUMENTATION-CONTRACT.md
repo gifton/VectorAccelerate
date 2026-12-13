@@ -82,11 +82,14 @@ in the normal suite. Full normal debug/release gates include those methods. Exac
 counts and evidence are recorded in AUDIT-3 slice 34.
 
 Since 22 November 2026 the `--skip` is no longer needed: see "Indices-only fused dispatch"
-below. Two things about running these commands today. Runtime compilation is reached with
+below. Runtime compilation is reached with
 `--build-system native`; under the default build system the bundle carries no shader
-sources. And both variables have to be set together: `MTL_SHADER_VALIDATION=1` on its own
-crashes any process that creates a `Metal4Context`, before a kernel runs. That was observed
-on 22 November 2026 at `dd598e5` on macOS 27.0.1; its cause has not been determined.
+sources. On 22 November 2026, at `dd598e5` on macOS 27.0.1, `MTL_SHADER_VALIDATION=1` on its
+own crashed any process that created a `Metal4Context` before a kernel ran, so both variables had
+to be set together. The cause was later found in Metal's asynchronous function-only pipeline
+entry. Since 26 November every pipeline is built through the descriptor entry
+(`PipelineCreationScanTests`), and shader validation on its own no longer needs the API layer;
+see "Shader validation on its own" in [the validation contract](METAL-VALIDATION-CONTRACT.md).
 
 ## Performance boundary
 
