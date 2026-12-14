@@ -680,6 +680,34 @@ LSE partialMax≤globalMax invariant verification; old arbitrary clamps are with
 deprecated `StreamingTopKKernel` still ships (its kernel truncates a `ulong` index to
 `uint`); README "Known Limitations" doc drift.
 
+**Open from the independent review of pull request 45 (December 2026), for the hardening:**
+- **The fused top-k kernel does not check caller buffers.** `FusedL2TopKKernel.encode`, `execute`
+  (every route, the chunked ones included) and `chunkedFindNearestNeighbors` take `queries` and
+  `dataset` buffers, and `encode` takes the output buffers too, and none checks that a buffer holds
+  the shape its parameters declare: at `269902f` the file has no use of `.length`. A caller that
+  declares more rows than a buffer holds makes the GPU read past its end, and the chunked routes
+  also bind the dataset at a byte offset computed from the declared count
+  (`chunkStart × dimension × 4`). This was already true before the line (`9b3e277`); the line
+  widens the dimensions `FusedL2TopKParameters` accepts from 768 to 4,096. It is the second instance
+  of the class, after `StreamingTopKKernel.processChunk`, which the line fixes
+  (`StreamingTopKBindingTests.testProcessChunkRefusesABufferOneFloatShort`). Close the class, not the
+  instance: every public entry that takes caller buffers with a declared shape checks their lengths
+  before encoding, and a mechanical test enforces it for new entries.
+- **`AcceleratedVectorOperations.multiply` builds a kernel on every call.** The entry, in
+  `VectorCoreIntegration.swift`, constructs a new `ElementwiseKernel` per call, which makes two
+  pipeline states and a stand-in buffer. Results are correct
+  (`IntegrationBoundaryTests.testVectorProviderMultiplyUsesRealKernel`); before the line the entry
+  always threw, because its pipeline name had no shader.
+- **Open question, not a known defect: pooled lease lifetimes.** Can a pooled lease token be
+  released before the GPU work that uses its buffer ends? `IVFSearchPipeline.search` takes
+  `queryToken`, `coarseListIndicesToken` and `coarseListDistancesToken` from `getBuffer` and then uses
+  only their `.buffer`, and a token returns its buffer to the pool when it is deinitialised. Swift does
+  not promise that a local lives to the end of its scope, so the last use of a token can be where it
+  is read, not where the GPU finishes. The same pattern may exist elsewhere: twenty files in `Sources/`
+  call `getBuffer(for:)` or `getBuffer(size:)` (at `269902f`), and only two sites hold tokens
+  explicitly with `withExtendedLifetime`. The review saw no early release; check this, and if it can happen, hold
+  each token until its GPU work completes.
+
 ## 7. Meta-lessons — the failure patterns to hunt (all observed here, most twice)
 
 1. **Comments that claim robustness ARE the bug's camouflage** ("Robustness check for
