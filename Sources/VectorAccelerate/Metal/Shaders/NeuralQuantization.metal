@@ -132,9 +132,8 @@ kernel void neural_encode_kernel(
         sum = fma(input[i], weightRow[i], sum);
     }
 
-    if (encoderBias) {
-        sum += encoderBias[latentDimIdx];
-    }
+    // A bias buffer is always bound: the host binds zeros when the model has no bias.
+    sum += encoderBias[latentDimIdx];
 
     // ReLU
     if (params.useActivation) {
@@ -180,10 +179,8 @@ kernel void neural_encode_quantize_kernel(
 
     projectToLatent(input, encoderWeights, latent, params.inputDimension, latentDim);
 
-    if (encoderBias) {
-        for (uint i = 0; i < latentDim; ++i) {
-            latent[i] += encoderBias[i];
-        }
+    for (uint i = 0; i < latentDim; ++i) {
+        latent[i] += encoderBias[i];
     }
 
     if (params.useActivation) {
@@ -240,9 +237,8 @@ kernel void neural_decode_kernel(
         sum = fma(latent[i], weightRow[i], sum);
     }
 
-    if (decoderBias) {
-        sum += decoderBias[outputDimIdx];
-    }
+    // A bias buffer is always bound: the host binds zeros when the model has no bias.
+    sum += decoderBias[outputDimIdx];
 
     outputVectors[(ulong)vectorIdx * params.inputDimension + outputDimIdx] = sum;
 }
@@ -291,9 +287,7 @@ kernel void neural_dequantize_decode_kernel(
             sum = fma(latent[i], weightRow[i], sum);
         }
 
-        if (decoderBias) {
-            sum += decoderBias[j];
-        }
+        sum += decoderBias[j];
 
         output[j] = sum;
     }
@@ -349,12 +343,10 @@ kernel void neural_encode_768_to_128_kernel(
         latent[j+2] = acc2.x + acc2.y + acc2.z + acc2.w;
         latent[j+3] = acc3.x + acc3.y + acc3.z + acc3.w;
 
-        if (encoderBias) {
-            latent[j+0] += encoderBias[j+0];
-            latent[j+1] += encoderBias[j+1];
-            latent[j+2] += encoderBias[j+2];
-            latent[j+3] += encoderBias[j+3];
-        }
+        latent[j+0] += encoderBias[j+0];
+        latent[j+1] += encoderBias[j+1];
+        latent[j+2] += encoderBias[j+2];
+        latent[j+3] += encoderBias[j+3];
     }
 
     // ReLU
@@ -430,12 +422,10 @@ kernel void neural_encode_768_to_64_kernel(
         latent[j+2] = acc2.x + acc2.y + acc2.z + acc2.w;
         latent[j+3] = acc3.x + acc3.y + acc3.z + acc3.w;
 
-        if (encoderBias) {
-            latent[j+0] += encoderBias[j+0];
-            latent[j+1] += encoderBias[j+1];
-            latent[j+2] += encoderBias[j+2];
-            latent[j+3] += encoderBias[j+3];
-        }
+        latent[j+0] += encoderBias[j+0];
+        latent[j+1] += encoderBias[j+1];
+        latent[j+2] += encoderBias[j+2];
+        latent[j+3] += encoderBias[j+3];
     }
 
     // ReLU
@@ -495,9 +485,7 @@ kernel void neural_encode_384_to_64_kernel(
         }
 
         float sum = acc.x + acc.y + acc.z + acc.w;
-        if (encoderBias) {
-            sum += encoderBias[j];
-        }
+        sum += encoderBias[j];
 
         latent[j] = params.useActivation ? max(sum, 0.0f) : sum;
     }
@@ -542,14 +530,14 @@ kernel void neural_encode_384_to_64_kernel(
 /// - buffer(1): scales [N]
 /// - buffer(2): decoder weights [inputDim, latentDim] row-major
 /// - buffer(3): output [N, inputDim]
-/// - buffer(4): decoder bias [inputDim] or null
+/// - buffer(4): decoder bias [inputDim]; always bound (zeros when the model has no bias)
 /// - buffer(5): NeuralQuantParams
 kernel void neural_dequantize_decode_2d_tg_kernel(
     device const char*  latentCodes    [[buffer(0)]],  // [N, latentDim] int8
     device const float* scales         [[buffer(1)]],  // [N]
     device const float* decoderWeights [[buffer(2)]],  // [inputDim, latentDim] row-major
     device float*       outputVectors  [[buffer(3)]],  // [N, inputDim] row-major
-    device const float* decoderBias    [[buffer(4)]],  // [inputDim] or null
+    device const float* decoderBias    [[buffer(4)]],  // [inputDim], always bound
     constant NeuralQuantParams& params [[buffer(5)]],
     uint3 tptg [[thread_position_in_threadgroup]],
     uint3 tgp  [[threadgroup_position_in_grid]],
@@ -621,8 +609,8 @@ kernel void neural_dequantize_decode_2d_tg_kernel(
     // Weight row for this output element: [latentDim] floats, cast to float4 for vectorized dot
     device const packed_float4* w4 = (device const packed_float4*)(decoderWeights + (ulong)outIdx * latentDim);
 
-    // Initialize with bias if present
-    float sum = decoderBias ? decoderBias[outIdx] : 0.0f;
+    // Initialize with the bias. A bias buffer is always bound: the host binds zeros when the model has none.
+    float sum = decoderBias[outIdx];
 
     // Fast paths for common latent dimensions with unrolled loops
     if (latentDim == 128) {
@@ -712,7 +700,7 @@ kernel void neural_dequantize_decode_2d_tg64_kernel(
     }
 
     device const packed_float4* w4 = (device const packed_float4*)(decoderWeights + (ulong)outIdx * latentDim);
-    float sum = decoderBias ? decoderBias[outIdx] : 0.0f;
+    float sum = decoderBias[outIdx];
 
     if (latentDim == 128) {
         #pragma unroll
@@ -798,7 +786,7 @@ kernel void neural_dequantize_decode_2d_tg128_kernel(
     }
 
     device const packed_float4* w4 = (device const packed_float4*)(decoderWeights + (ulong)outIdx * latentDim);
-    float sum = decoderBias ? decoderBias[outIdx] : 0.0f;
+    float sum = decoderBias[outIdx];
 
     if (latentDim == 128) {
         #pragma unroll
@@ -883,7 +871,7 @@ kernel void neural_dequantize_decode_2d_tg256_kernel(
     }
 
     device const packed_float4* w4 = (device const packed_float4*)(decoderWeights + (ulong)outIdx * latentDim);
-    float sum = decoderBias ? decoderBias[outIdx] : 0.0f;
+    float sum = decoderBias[outIdx];
 
     if (latentDim == 128) {
         #pragma unroll
@@ -930,7 +918,7 @@ kernel void neural_dequantize_decode_2d_transposed_v2_kernel(
     device const float* scales          [[buffer(1)]],  // [N]
     device const float* decoderWeightsT [[buffer(2)]],  // [latentDim, inputDim] TRANSPOSED
     device float*       outputVectors   [[buffer(3)]],  // [N, inputDim]
-    device const float* decoderBias     [[buffer(4)]],  // [inputDim] or null
+    device const float* decoderBias     [[buffer(4)]],  // [inputDim], always bound
     constant NeuralQuantParams& params  [[buffer(5)]],
     uint3 tptg [[thread_position_in_threadgroup]],
     uint3 tgp  [[threadgroup_position_in_grid]]
@@ -993,16 +981,12 @@ kernel void neural_dequantize_decode_2d_transposed_v2_kernel(
     const uint numOutputs = min(4u, inputDim - outBase);
 
     // Initialize accumulators with bias
+    // Safe load of bias values: only the outputs this tile has are read.
     float4 acc;
-    if (decoderBias) {
-        // Safe load of bias values
-        acc.x = (numOutputs > 0) ? decoderBias[outBase + 0] : 0.0f;
-        acc.y = (numOutputs > 1) ? decoderBias[outBase + 1] : 0.0f;
-        acc.z = (numOutputs > 2) ? decoderBias[outBase + 2] : 0.0f;
-        acc.w = (numOutputs > 3) ? decoderBias[outBase + 3] : 0.0f;
-    } else {
-        acc = float4(0.0f);
-    }
+    acc.x = (numOutputs > 0) ? decoderBias[outBase + 0] : 0.0f;
+    acc.y = (numOutputs > 1) ? decoderBias[outBase + 1] : 0.0f;
+    acc.z = (numOutputs > 2) ? decoderBias[outBase + 2] : 0.0f;
+    acc.w = (numOutputs > 3) ? decoderBias[outBase + 3] : 0.0f;
 
     // A packed vector relaxes alignment, not its four-element footprint. The
     // final output tile may contain only 1-3 weights per latent row; reading a
@@ -1156,7 +1140,7 @@ kernel void neural_dequantize_decode_768_128_transposed_kernel(
     const uint outBase = tgp.y * 128 + tptg.y * 4;
     if (outBase >= INPUT_DIM) return;
 
-    float4 acc0 = decoderBias ? *((device const packed_float4*)(decoderBias + outBase)) : float4(0.0f);
+    float4 acc0 = *((device const packed_float4*)(decoderBias + outBase));
     float4 acc1 = float4(0.0f);
 
     #pragma unroll
@@ -1218,7 +1202,7 @@ kernel void neural_dequantize_decode_768_64_transposed_kernel(
     const uint outBase = tgp.y * 128 + tptg.y * 4;
     if (outBase >= INPUT_DIM) return;
 
-    float4 acc0 = decoderBias ? *((device const packed_float4*)(decoderBias + outBase)) : float4(0.0f);
+    float4 acc0 = *((device const packed_float4*)(decoderBias + outBase));
     float4 acc1 = float4(0.0f);
 
     #pragma unroll
@@ -1280,7 +1264,7 @@ kernel void neural_dequantize_decode_384_64_transposed_kernel(
     const uint outBase = tgp.y * 128 + tptg.y * 4;
     if (outBase >= INPUT_DIM) return;
 
-    float4 acc0 = decoderBias ? *((device const packed_float4*)(decoderBias + outBase)) : float4(0.0f);
+    float4 acc0 = *((device const packed_float4*)(decoderBias + outBase));
     float4 acc1 = float4(0.0f);
 
     #pragma unroll

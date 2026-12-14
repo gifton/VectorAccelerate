@@ -186,6 +186,47 @@ final class CapabilityCapPolicyTests: XCTestCase {
         XCTAssertEqual(strided.k, 200, "custom-stride init silently clamped k")
     }
 
+    // MARK: - fusedDistanceTopK: over-cap k must throw, not clamp
+
+    /// `TopKSelectionKernel.fusedDistanceTopK` computed `actualK = min(k, TopKParameters.maxK)` and
+    /// returned a result whose `k` was the clamped value: a top-200 request came back as a top-128 with
+    /// no signal. Nothing guarded it, unlike `select()`. It must throw before allocating or encoding.
+    /// (Consumer port, work order item 3.1; the kind is closed by
+    /// `CapabilitySourceScanTests.testNoRequestIsClampedToACapabilityConstant`.)
+    func testFusedDistanceTopKThrowsAboveCapInsteadOfClamping() async throws {
+        let topK = try await TopKSelectionKernel(context: context)
+        let dot = try await DotProductKernel(context: context)
+        let device = context.device.rawDevice
+
+        let numQueries = 2, numDatabase = 300, dimension = 4
+        let queryValues = (0..<numQueries * dimension).map { Float($0 % 5) }
+        let databaseValues = (0..<numDatabase * dimension).map { Float($0 % 7) }
+        let queries = try XCTUnwrap(device.makeBuffer(
+            bytes: queryValues, length: queryValues.count * 4, options: .storageModeShared))
+        let database = try XCTUnwrap(device.makeBuffer(
+            bytes: databaseValues, length: databaseValues.count * 4, options: .storageModeShared))
+        let parameters = DotProductParameters(numQueries: numQueries, numDatabase: numDatabase, dimension: dimension)
+
+        for k in [129, 200, 0] {
+            do {
+                let result = try await topK.fusedDistanceTopK(
+                    distanceKernel: dot, queries: queries, database: database,
+                    distanceParams: parameters, k: k, mode: .maximum)
+                XCTFail("k \(k) must throw; got a result with k \(result.k)")
+            } catch let error as VectorError {
+                XCTAssertEqual(error.kind, .invalidData, "k \(k): \(error)")
+            }
+        }
+
+        // Control: the cap itself is served in full.
+        let served = try await topK.fusedDistanceTopK(
+            distanceKernel: dot, queries: queries, database: database,
+            distanceParams: parameters, k: 128, mode: .maximum)
+        XCTAssertEqual(served.k, 128)
+        XCTAssertEqual(served.batchSize, numQueries)
+        XCTAssertEqual(served.results(for: 0).count, 128)
+    }
+
     // MARK: - topk_select_batch_kernel: over-cap K must sentinel-fill, not no-op
 
     /// K > 128 hit `if (K > MAX_K) return;` — the output buffer kept whatever bytes the
@@ -226,11 +267,84 @@ final class CapabilityCapPolicyTests: XCTestCase {
         }
     }
 
+    // MARK: - batch_select_k_nearest_*: over-cap K must sentinel-fill, not no-op
+
+    /// `batch_select_k_nearest_ascending` and `_descending` had `if (k_param == 0 || k_param > MAX_K_PRIVATE)
+    /// return;`, so a `k` above 128 left the output holding whatever bytes were there. `topk_select_batch_kernel`
+    /// and `fused_l2_topk` already publish sentinels in that case, and this pair now does too (consumer
+    /// port, work order item 3.1). Three kernels still return at a cap without writing; the host cannot
+    /// reach them, and `CapabilitySourceScanTests.testNoShaderReturnsAtACapWithoutWriting` lists them and
+    /// fails on a fourth. `WarpOptimizedSelectionKernel.execute` throws host-side, so the kernels are
+    /// driven directly, which is what the raw `encodeBatch` entry allows.
+    ///
+    /// The grid is over-dispatched on purpose (4 × 2 threadgroups for 3 queries × 1 batch) and each output
+    /// carries two canary slots past its end.
+    func testBatchSelectOverCapSentinelFills() throws {
+        try ShippedMetalLibraries.forEach { device, library, label in
+            let queue = try XCTUnwrap(device.makeCommandQueue())
+            let variants: [(name: String, pad: Float)] = [
+                ("batch_select_k_nearest_ascending", .infinity),
+                ("batch_select_k_nearest_descending", -.infinity),
+            ]
+            for variant in variants {
+                let pipeline = try device.makeComputePipelineState(
+                    function: XCTUnwrap(library.makeFunction(name: variant.name), "\(label): \(variant.name)"))
+
+                for k in [129, 200] {
+                    let queryCount = 3, candidateCount = 10
+                    let input = (0..<queryCount * candidateCount).map { Float($0) }
+                    let distances = try XCTUnwrap(device.makeBuffer(
+                        bytes: input, length: input.count * 4, options: .storageModeShared))
+
+                    let slots = queryCount * k
+                    let poisonIndices = [UInt32](repeating: 0xDEAD_BEEF, count: slots + 2)
+                    let poisonValues = [Float](repeating: 12345, count: slots + 2)
+                    let indices = try XCTUnwrap(device.makeBuffer(
+                        bytes: poisonIndices, length: poisonIndices.count * 4, options: .storageModeShared))
+                    let values = try XCTUnwrap(device.makeBuffer(
+                        bytes: poisonValues, length: poisonValues.count * 4, options: .storageModeShared))
+
+                    let command = try XCTUnwrap(queue.makeCommandBuffer())
+                    let encoder = try XCTUnwrap(command.makeComputeCommandEncoder())
+                    encoder.setComputePipelineState(pipeline)
+                    encoder.setBuffer(distances, offset: 0, index: 0)
+                    encoder.setBuffer(indices, offset: 0, index: 1)
+                    encoder.setBuffer(values, offset: 0, index: 2)
+                    for (offset, value) in [1, queryCount, candidateCount, k].enumerated() {
+                        var word = UInt32(value)   // batchSize, queryCount, candidateCount, k_param
+                        encoder.setBytes(&word, length: 4, index: 3 + offset)
+                    }
+                    encoder.dispatchThreadgroups(
+                        MTLSize(width: 1, height: queryCount + 1, depth: 2),
+                        threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+                    encoder.endEncoding()
+                    command.commit()
+                    command.waitUntilCompleted()
+                    XCTAssertEqual(command.status, .completed, String(describing: command.error))
+
+                    let readIndices = Array(UnsafeBufferPointer(
+                        start: indices.contents().assumingMemoryBound(to: UInt32.self), count: slots + 2))
+                    let readValues = Array(UnsafeBufferPointer(
+                        start: values.contents().assumingMemoryBound(to: Float.self), count: slots + 2))
+                    let context = "\(label) \(variant.name) k=\(k)"
+
+                    XCTAssertEqual(readIndices.prefix(slots).filter { $0 != 0xFFFF_FFFF }.count, 0,
+                                   "\(context): index slots that are not the sentinel")
+                    XCTAssertEqual(readValues.prefix(slots).filter { $0 != variant.pad }.count, 0,
+                                   "\(context): value slots that are not \(variant.pad)")
+                    XCTAssertEqual(Array(readIndices.suffix(2)), [0xDEAD_BEEF, 0xDEAD_BEEF], "\(context): index canaries")
+                    XCTAssertEqual(Array(readValues.suffix(2)), [12345, 12345], "\(context): value canaries")
+                }
+            }
+        }
+    }
+
     // MARK: - fused_l2_topk: over-cap D must sentinel-fill, not no-op
 
     /// `if (D > MAX_D || tgs > MAX_TGS || K == 0) return;` left the entire output
-    /// untouched. Driven kernel-direct (the params type guards D <= 768, so the host
-    /// path can't reach it — the kernel must still never publish stale bytes).
+    /// untouched. Driven kernel-direct: the host cannot reach it, because
+    /// `FusedL2TopKKernel.encode` throws above 768 dimensions and `execute` routes such
+    /// shapes to the two-pass kernels. The kernel must still never publish stale bytes.
     func testFusedL2TopKOverDimSentinelFills() async throws {
         let pipeline = try await context.getPipeline(functionName: "fused_l2_topk")
         let device = context.device.rawDevice

@@ -273,8 +273,8 @@ public final class BatchMatrixKernel: @unchecked Sendable, Metal4Kernel {
             )
         }
 
-        self.fusedPipeline = try await device.makeComputePipelineState(function: fusedFunc)
-        self.stridedPipeline = try await device.makeComputePipelineState(function: stridedFunc)
+        self.fusedPipeline = try await device.makeComputePipelineStateViaDescriptor(function: fusedFunc)
+        self.stridedPipeline = try await device.makeComputePipelineStateViaDescriptor(function: stridedFunc)
     }
 
     // MARK: - Warm Up

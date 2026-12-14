@@ -48,7 +48,7 @@ public final class KMeansAssignKernel: @unchecked Sendable, Metal4Kernel {
             let library = try await context.shaderCompiler.getDefaultLibrary()
 
             if let function = library.makeFunction(name: "kmeans_assign_points") {
-                self.tiledAssignmentPipeline = try await context.device.rawDevice.makeComputePipelineState(function: function)
+                self.tiledAssignmentPipeline = try await context.device.rawDevice.makeComputePipelineStateViaDescriptor(function: function)
                 loadedOptimized = true
                 VectorLogDebug("Loaded high-performance tiled KMeans kernel", category: "KMeansAssign")
             }
@@ -151,8 +151,10 @@ public final class KMeansAssignKernel: @unchecked Sendable, Metal4Kernel {
         encoder.setBytes(&nCents, length: MemoryLayout<UInt32>.size, index: 5)
         encoder.setBytes(&dim, length: MemoryLayout<UInt32>.size, index: 6)
 
-        // Apple Silicon Memory Safety: Calculate dynamic tile capacity (limit to 32KB shared memory)
-        let maxSharedMem = pipeline.device.maxThreadgroupMemoryLength
+        // Apple Silicon Memory Safety: Calculate dynamic tile capacity (limit to 32KB shared memory).
+        // The limit is taken down to a multiple of 16 so that the length set below, which is rounded
+        // up to one, cannot pass it.
+        let maxSharedMem = pipeline.device.maxThreadgroupMemoryLength / 16 * 16
         let bytesPerCentroid = dimension * MemoryLayout<Float>.stride
         
         // Capacitance logic: Aim for 32 centroids per tile, but mathematically bound by hardware 32KB limit
@@ -162,7 +164,13 @@ public final class KMeansAssignKernel: @unchecked Sendable, Metal4Kernel {
         var tCap = UInt32(tileCapacity)
         encoder.setBytes(&tCap, length: MemoryLayout<UInt32>.size, index: 7)
         
-        let threadgroupMemoryLength = tileCapacity * bytesPerCentroid
+        // Metal requires a threadgroup memory length that is a multiple of 16 bytes, and Metal API
+        // validation aborts on one that is not. A tile of fewer than 32 centroids at a dimension that
+        // is not a multiple of 4 need not be one (three centroids of 2,049 dimensions are 24,588
+        // bytes), so round up; the kernel reads only the tile's own floats
+        // (FusedRouteCallerTests.testKMeansTiledAssignmentAtDimensionsThatAreNotMultiplesOfFour, which
+        // can only fail on this under MTL_DEBUG_LAYER=1).
+        let threadgroupMemoryLength = (tileCapacity * bytesPerCentroid + 15) / 16 * 16
         encoder.setThreadgroupMemoryLength(threadgroupMemoryLength, index: 0)
 
         // Dynamic Grid Configuration: Align threadgroups with SIMD-group width (32)
@@ -192,7 +200,18 @@ public final class KMeansAssignKernel: @unchecked Sendable, Metal4Kernel {
 
     // MARK: - Fallback FusedL2TopK Assignment
 
-    private func assignFusedL2TopK(
+    /// Assignment through `FusedL2TopKKernel` with `k` = 1, taken when the tiled kernel
+    /// `kmeans_assign_points` could not be loaded: the library does not have it, or building its pipeline
+    /// failed, which `init` logs at debug level and carries on from. Every shipped library has the kernel
+    /// (`ShaderLibraryCompletenessTests`), so `assign` does not normally reach this.
+    ///
+    /// Above 768 dimensions this path used to throw, which made a failed load visible there. It now serves
+    /// every dimension the kernel does, so a failed load above 768 is as quiet as it always was below.
+    ///
+    /// Internal rather than private so `FusedRouteCallerTests.testKMeansFusedFallbackAt769Dimensions` can
+    /// drive it: it is a caller of `FusedL2TopKKernel` and has to stay correct at every dimension that
+    /// kernel serves.
+    func assignFusedL2TopK(
         vectors: any MTLBuffer,
         centroids: any MTLBuffer,
         numVectors: Int,

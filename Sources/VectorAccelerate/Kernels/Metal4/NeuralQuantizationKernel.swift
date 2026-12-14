@@ -296,10 +296,10 @@ public final class NeuralQuantizationKernel: @unchecked Sendable, Metal4Kernel {
         }
         zeroEncoderBias.label = "NeuralQuantize.zeroEncoderBias"
         self.zeroEncoderBias = zeroEncoderBias
-        self.encodePipeline = try await device.makeComputePipelineState(function: encodeFunc)
-        self.decodePipeline = try await device.makeComputePipelineState(function: decodeFunc)
-        self.encodeQuantizePipeline = try await device.makeComputePipelineState(function: encodeQuantizeFunc)
-        self.dequantizeDecodePipeline = try await device.makeComputePipelineState(function: dequantizeDecodeFunc)
+        self.encodePipeline = try await device.makeComputePipelineStateViaDescriptor(function: encodeFunc)
+        self.decodePipeline = try await device.makeComputePipelineStateViaDescriptor(function: decodeFunc)
+        self.encodeQuantizePipeline = try await device.makeComputePipelineStateViaDescriptor(function: encodeQuantizeFunc)
+        self.dequantizeDecodePipeline = try await device.makeComputePipelineStateViaDescriptor(function: dequantizeDecodeFunc)
 
         // Try to load optimized 2D decode kernel variants
         var loadedAny = false
@@ -307,7 +307,7 @@ public final class NeuralQuantizationKernel: @unchecked Sendable, Metal4Kernel {
         // Load 32-thread variant
         if let func32 = library.makeFunction(name: "neural_dequantize_decode_2d_tg_kernel") {
             do {
-                self.optimizedDecodePipeline32 = try await device.makeComputePipelineState(function: func32)
+                self.optimizedDecodePipeline32 = try await device.makeComputePipelineStateViaDescriptor(function: func32)
                 loadedAny = true
             } catch {
                 VectorLogDebug("Failed to compile 32-thread decode kernel: \(error)", category: "NeuralQuantization")
@@ -317,7 +317,7 @@ public final class NeuralQuantizationKernel: @unchecked Sendable, Metal4Kernel {
         // Load 64-thread variant
         if let func64 = library.makeFunction(name: "neural_dequantize_decode_2d_tg64_kernel") {
             do {
-                self.optimizedDecodePipeline64 = try await device.makeComputePipelineState(function: func64)
+                self.optimizedDecodePipeline64 = try await device.makeComputePipelineStateViaDescriptor(function: func64)
                 loadedAny = true
             } catch {
                 VectorLogDebug("Failed to compile 64-thread decode kernel: \(error)", category: "NeuralQuantization")
@@ -327,7 +327,7 @@ public final class NeuralQuantizationKernel: @unchecked Sendable, Metal4Kernel {
         // Load 128-thread variant (empirically best performer)
         if let func128 = library.makeFunction(name: "neural_dequantize_decode_2d_tg128_kernel") {
             do {
-                self.optimizedDecodePipeline128 = try await device.makeComputePipelineState(function: func128)
+                self.optimizedDecodePipeline128 = try await device.makeComputePipelineStateViaDescriptor(function: func128)
                 loadedAny = true
             } catch {
                 VectorLogDebug("Failed to compile 128-thread decode kernel: \(error)", category: "NeuralQuantization")
@@ -337,7 +337,7 @@ public final class NeuralQuantizationKernel: @unchecked Sendable, Metal4Kernel {
         // Load 256-thread variant
         if let func256 = library.makeFunction(name: "neural_dequantize_decode_2d_tg256_kernel") {
             do {
-                self.optimizedDecodePipeline256 = try await device.makeComputePipelineState(function: func256)
+                self.optimizedDecodePipeline256 = try await device.makeComputePipelineStateViaDescriptor(function: func256)
                 loadedAny = true
             } catch {
                 VectorLogDebug("Failed to compile 256-thread decode kernel: \(error)", category: "NeuralQuantization")
@@ -348,7 +348,7 @@ public final class NeuralQuantizationKernel: @unchecked Sendable, Metal4Kernel {
         var hasTransposed = false
         if let funcTransposed = library.makeFunction(name: "neural_dequantize_decode_2d_transposed_v2_kernel") {
             do {
-                self.optimizedDecodeTransposedPipeline = try await device.makeComputePipelineState(function: funcTransposed)
+                self.optimizedDecodeTransposedPipeline = try await device.makeComputePipelineStateViaDescriptor(function: funcTransposed)
                 hasTransposed = true
                 VectorLogDebug("Loaded vectorized transposed decode kernel", category: "NeuralQuantization")
             } catch {
@@ -358,13 +358,13 @@ public final class NeuralQuantizationKernel: @unchecked Sendable, Metal4Kernel {
 
         // Load specialized transposed variants
         if let f768_128 = library.makeFunction(name: "neural_dequantize_decode_768_128_transposed_kernel") {
-            self.optimizedDecode768_128Pipeline = try? await device.makeComputePipelineState(function: f768_128)
+            self.optimizedDecode768_128Pipeline = try? await device.makeComputePipelineStateViaDescriptor(function: f768_128)
         }
         if let f768_64 = library.makeFunction(name: "neural_dequantize_decode_768_64_transposed_kernel") {
-            self.optimizedDecode768_64Pipeline = try? await device.makeComputePipelineState(function: f768_64)
+            self.optimizedDecode768_64Pipeline = try? await device.makeComputePipelineStateViaDescriptor(function: f768_64)
         }
         if let f384_64 = library.makeFunction(name: "neural_dequantize_decode_384_64_transposed_kernel") {
-            self.optimizedDecode384_64Pipeline = try? await device.makeComputePipelineState(function: f384_64)
+            self.optimizedDecode384_64Pipeline = try? await device.makeComputePipelineStateViaDescriptor(function: f384_64)
         }
 
         self.hasTransposedDecode = hasTransposed
@@ -380,8 +380,8 @@ public final class NeuralQuantizationKernel: @unchecked Sendable, Metal4Kernel {
         // Load Phase 5 specialized 2-pass kernels
         if let p1 = library.makeFunction(name: "neural_encode_pass1"),
            let p2 = library.makeFunction(name: "neural_quantize_pass2") {
-            self.tiledEncodePass1Pipeline = try? await device.makeComputePipelineState(function: p1)
-            self.tiledQuantizePass2Pipeline = try? await device.makeComputePipelineState(function: p2)
+            self.tiledEncodePass1Pipeline = try? await device.makeComputePipelineStateViaDescriptor(function: p1)
+            self.tiledQuantizePass2Pipeline = try? await device.makeComputePipelineStateViaDescriptor(function: p2)
         }
 
         self.useOptimizedDecode = loadedAny

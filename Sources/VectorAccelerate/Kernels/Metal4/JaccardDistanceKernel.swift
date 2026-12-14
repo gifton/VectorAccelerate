@@ -181,7 +181,7 @@ public final class JaccardDistanceKernel: @unchecked Sendable, Metal4Kernel, Fus
         }
 
         let device = context.device.rawDevice
-        self.pipeline = try await device.makeComputePipelineState(function: function)
+        self.pipeline = try await device.makeComputePipelineStateViaDescriptor(function: function)
 
         // Validate hardware support
         if pipeline.maxTotalThreadsPerThreadgroup < threadsPerThreadgroup {

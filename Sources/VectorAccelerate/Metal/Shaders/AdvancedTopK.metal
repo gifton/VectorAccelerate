@@ -190,14 +190,13 @@ kernel void fused_l2_topk(
     if (D > MAX_D || tgs > MAX_TGS) {
         // VA3-011: capability cap must never be a silent no-op (stale output bytes).
         // Sentinel-fill this query's K slots before bailing (CapabilityCapPolicyTests
-        // .testFusedL2TopKOverDimSentinelFills). FusedL2TopKParameters guards D <= MAX_D
-        // host-side; this covers direct kernel dispatch. Uniform condition, no barriers yet.
+        // .testFusedL2TopKOverDimSentinelFills). Host-side, FusedL2TopKKernel.encode throws for
+        // D > MAX_D and its router sends such shapes to the two-pass kernels, so only direct
+        // kernel dispatch lands here. Uniform condition, no barriers yet.
         const ulong cap_off = (ulong)q_id * K;
         for (uint i = tid; i < K; i += tgs) {
             result_indices[cap_off + i] = SENTINEL_INDEX;
-            if (result_distances != nullptr) {
-                result_distances[cap_off + i] = INFINITY;
-            }
+            result_distances[cap_off + i] = INFINITY;
         }
         return;
     }
@@ -243,9 +242,7 @@ kernel void fused_l2_topk(
         BestCand winner = parallel_min_reduce(scratch, local, tid, tgs);
         if (tid == 0) {
             result_indices[output_offset + sel] = winner.index;
-            if (result_distances != nullptr) {
-                result_distances[output_offset + sel] = winner.distance;
-            }
+            result_distances[output_offset + sel] = winner.distance;
             winner_thread = winner.index == SENTINEL_INDEX ? SENTINEL_INDEX : winner.pos;
         }
         // Publish the owner and finish all reads of this reduction's scratch.
@@ -525,9 +522,7 @@ kernel void warp_select_small_k_ascending(
             ? local_k[lane_id]
             : IndexDistance{SENTINEL_INDEX, prop.init_dist()};
         indices[output_offset + lane_id] = result.index;
-        if (values != nullptr) {
-            values[output_offset + lane_id] = result.distance;
-        }
+        values[output_offset + lane_id] = result.distance;
     }
 }
 
@@ -593,9 +588,7 @@ kernel void warp_select_small_k_descending(
             ? local_k[lane_id]
             : IndexDistance{SENTINEL_INDEX, prop.init_dist()};
         indices[output_offset + lane_id] = result.index;
-        if (values != nullptr) {
-            values[output_offset + lane_id] = result.distance;
-        }
+        values[output_offset + lane_id] = result.distance;
     }
 }
 
@@ -619,13 +612,28 @@ kernel void batch_select_k_nearest_ascending(
     const uint query_idx = gid.y;
 
     if (batch_idx >= batchSize || query_idx >= queryCount) return;
-    if (k_param == 0 || k_param > MAX_K_PRIVATE) return;
+    if (k_param == 0) return;
+
+    const ulong output_offset = ((ulong)batch_idx * queryCount + query_idx) * k_param;
+
+    if (k_param > MAX_K_PRIVATE) {
+        // A capability cap must never be a silent no-op: the caller would read back whatever bytes the
+        // output held. Publish an all-sentinel row instead, as topk_select_batch_kernel and fused_l2_topk
+        // do (CapabilityCapPolicyTests.testBatchSelectOverCapSentinelFills). One thread writes, as in the
+        // selection below, so the fill does not depend on the threadgroup width the host dispatches.
+        if (tid == 0) {
+            for (uint i = 0; i < k_param; ++i) {
+                indices[output_offset + i] = SENTINEL_INDEX;
+                values[output_offset + i] = INFINITY;
+            }
+        }
+        return;
+    }
 
     const uint K = metal::min(k_param, candidateCount);
 
-    // Calculate input/output offsets
+    // Calculate input offset
     const ulong input_offset = ((ulong)batch_idx * queryCount + query_idx) * candidateCount;
-    const ulong output_offset = ((ulong)batch_idx * queryCount + query_idx) * k_param;
     const device float* query_distances = distances + input_offset;
 
     // Use max-heap to track K smallest (root = largest of the K smallest)
@@ -676,14 +684,10 @@ kernel void batch_select_k_nearest_ascending(
         for (uint i = 0; i < k_param; ++i) {
             if (i < K) {
                 indices[output_offset + i] = heap_idx[i];
-                if (values != nullptr) {
-                    values[output_offset + i] = heap_dist[i];
-                }
+                values[output_offset + i] = heap_dist[i];
             } else {
                 indices[output_offset + i] = SENTINEL_INDEX;
-                if (values != nullptr) {
-                    values[output_offset + i] = INFINITY;
-                }
+                values[output_offset + i] = INFINITY;
             }
         }
     }
@@ -705,13 +709,26 @@ kernel void batch_select_k_nearest_descending(
     const uint query_idx = gid.y;
 
     if (batch_idx >= batchSize || query_idx >= queryCount) return;
-    if (k_param == 0 || k_param > MAX_K_PRIVATE) return;
+    if (k_param == 0) return;
+
+    const ulong output_offset = ((ulong)batch_idx * queryCount + query_idx) * k_param;
+
+    if (k_param > MAX_K_PRIVATE) {
+        // Over-cap k: an all-sentinel row from one thread — see batch_select_k_nearest_ascending.
+        // The padding value of a descending selection is -INFINITY.
+        if (tid == 0) {
+            for (uint i = 0; i < k_param; ++i) {
+                indices[output_offset + i] = SENTINEL_INDEX;
+                values[output_offset + i] = -INFINITY;
+            }
+        }
+        return;
+    }
 
     const uint K = metal::min(k_param, candidateCount);
 
-    // Calculate input/output offsets
+    // Calculate input offset
     const ulong input_offset = ((ulong)batch_idx * queryCount + query_idx) * candidateCount;
-    const ulong output_offset = ((ulong)batch_idx * queryCount + query_idx) * k_param;
     const device float* query_distances = distances + input_offset;
 
     // Use min-heap to track K largest (root = smallest of the K largest)
@@ -773,14 +790,10 @@ kernel void batch_select_k_nearest_descending(
         for (uint i = 0; i < k_param; ++i) {
             if (i < K) {
                 indices[output_offset + i] = sorted_idx[i];
-                if (values != nullptr) {
-                    values[output_offset + i] = sorted_dist[i];
-                }
+                values[output_offset + i] = sorted_dist[i];
             } else {
                 indices[output_offset + i] = SENTINEL_INDEX;
-                if (values != nullptr) {
-                    values[output_offset + i] = -INFINITY;
-                }
+                values[output_offset + i] = -INFINITY;
             }
         }
     }

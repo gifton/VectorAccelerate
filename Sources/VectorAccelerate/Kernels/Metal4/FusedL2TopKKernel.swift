@@ -7,15 +7,45 @@
 //  Phase 5: Kernel Migrations - Batch 2, Priority 2
 //
 //  Features:
-//  - Single-pass L2 distance + top-k selection
-//  - Avoids materializing full distance matrix
-//  - Chunk-based streaming for large datasets
+//  - Single-pass L2 distance + top-k selection where the fused kernel can serve the shape
+//    (dimension <= 768 and k <= 8), with no distance matrix
+//  - Exact two-pass routes for every other shape up to 4,096 dimensions and k = 128
+//  - Chunked routes when the distance matrix would exceed the configured guardrail
+//  - One public capability query, and a result that names the kernel route that served it
 //  - Thread-safe for concurrent encoding
 
 import Foundation
 @preconcurrency import Metal
 import QuartzCore
 import VectorCore
+
+// MARK: - Kernel Routes
+
+/// Which kernels serve a `FusedL2TopKKernel` call.
+///
+/// `FusedL2TopKKernel.route(for:config:)` says which route a shape will take, and
+/// `Metal4FusedL2TopKResult.route` says which one did. The two are held equal by
+/// `FusedL2TopKRoutePolicyTests.testResultReportsTheRouteThatServed`.
+///
+/// A later kernel route would be a new case here. That breaks a client `switch` that lists every case
+/// and has no `default`, so write one.
+public enum FusedL2TopKRoute: String, Sendable, CaseIterable {
+    /// `fused_l2_topk`: distances and selection in one pass, with no distance matrix.
+    case fused
+
+    /// `l2_distance_kernel` into a full distance matrix, then `warp_select_small_k_ascending`.
+    case twoPassWarpSelection
+
+    /// `l2_distance_kernel` into a full distance matrix, then `topk_select_batch_kernel`.
+    case twoPassStandardSelection
+
+    /// The two-pass pair on one slice of the dataset at a time, each slice's top-k merged into a running
+    /// top-k on the GPU by `merge_topk_sorted_kernel`.
+    case chunkedGPUMerge
+
+    /// The two-pass pair on one slice of the dataset at a time, each slice's top-k merged on the CPU.
+    case chunkedCPUMerge
+}
 
 // MARK: - Parameters
 
@@ -35,20 +65,51 @@ public struct FusedL2TopKParameters: Sendable {
     /// Number of top elements to select (K)
     public let k: UInt32
 
-    /// Maximum K supported by the kernel
+    /// Largest `k` the kernel serves. Not every kernel route reaches it: the fused route stops at
+    /// `fusedRouteMaxK` and warp selection at 32, and `FusedL2TopKKernel.route(for:config:)` picks a route
+    /// that serves the `k` asked for.
     public static let maxK: Int = 128
 
-    /// Maximum dimension supported by the kernel (supports BERT-768)
+    /// The fused route's dimension limit, under the name it had when it was the whole kernel's.
+    ///
+    /// Until the limit moved to the fused route, `init` rejected every dimension above this value. It no
+    /// longer does: the kernel serves up to `maxSupportedDimension`.
+    @available(*, deprecated, message: "768 is the fused route's limit, not the kernel's. Use fusedRouteMaxDimension for the fused route, maxSupportedDimension for the kernel, or FusedL2TopKKernel.fusedRouteCanServe(dimension:k:).")
     public static let maxDimension: Int = 768
+
+    /// Largest dimension the fused single-pass route serves.
+    ///
+    /// The fused shader caches the query in threadgroup memory sized by its `MAX_D` constant.
+    /// `FusedL2TopKCapabilityTests.testShaderLimitsMatchSwiftCapabilityConstants` holds this value equal to
+    /// that constant.
+    public static let fusedRouteMaxDimension: Int = 768
+
+    /// Largest `k` the fused single-pass route serves exactly.
+    ///
+    /// Each of its threads retains `K_PRIVATE` candidates, so a larger `k` is not an exact global top-k.
+    /// Held equal to the shader constant by the same test as `fusedRouteMaxDimension`.
+    public static let fusedRouteMaxK: Int = 8
+
+    /// Largest dimension the kernel serves, on its two-pass and chunked routes.
+    ///
+    /// The distance kernel behind those routes has no dimension limit of its own. This is the top of the
+    /// range the routes are tested over (`FusedL2TopKRouteMatrixTests`), and `init` throws above it so that
+    /// no untested dimension is reachable.
+    public static let maxSupportedDimension: Int = 4096
 
     /// Create parameters for fused L2 + Top-K.
     ///
+    /// A shape this accepts is one the kernel serves; which kernel route serves it is
+    /// `FusedL2TopKKernel.route(for:config:)`.
+    ///
     /// - Parameters:
-    ///   - numQueries: Number of query vectors (must be > 0)
-    ///   - numDataset: Number of dataset vectors (must be > 0)
-    ///   - dimension: Vector dimension (must be > 0 and <= maxDimension)
+    ///   - numQueries: Number of query vectors (must be > 0 and fit in 32 bits)
+    ///   - numDataset: Number of dataset vectors (must be > 0 and fit in 32 bits)
+    ///   - dimension: Vector dimension (must be > 0 and <= maxSupportedDimension)
     ///   - k: Number of nearest neighbors to find (must be > 0 and <= maxK)
     /// - Throws: `IndexError.invalidInput` if any parameter is invalid
+    ///   (`FusedL2TopKCapabilityTests.testParametersAcceptUpTo4096DimensionsAndThrowAt4097`,
+    ///   `.testParametersThrowAboveK128`, `.testParametersThrowForCountsBeyond32Bits`)
     public init(
         numQueries: Int,
         numDataset: Int,
@@ -61,12 +122,19 @@ public struct FusedL2TopKParameters: Sendable {
         guard numDataset > 0 else {
             throw IndexError.invalidInput(message: "numDataset must be positive, got \(numDataset)")
         }
+        // The shaders index rows with 32-bit integers. A larger count used to trap in the conversions
+        // at the end of this initialiser (FusedL2TopKCapabilityTests.testParametersThrowForCountsBeyond32Bits).
+        guard numQueries <= Int(UInt32.max), numDataset <= Int(UInt32.max) else {
+            throw IndexError.invalidInput(
+                message: "numQueries (\(numQueries)) and numDataset (\(numDataset)) must each fit in 32 bits"
+            )
+        }
         guard dimension > 0 else {
             throw IndexError.invalidInput(message: "dimension must be positive, got \(dimension)")
         }
-        guard dimension <= Self.maxDimension else {
+        guard dimension <= Self.maxSupportedDimension else {
             throw IndexError.invalidInput(
-                message: "dimension \(dimension) exceeds maximum supported dimension \(Self.maxDimension)"
+                message: "dimension \(dimension) exceeds maximum supported dimension \(Self.maxSupportedDimension)"
             )
         }
         guard k > 0 else {
@@ -92,14 +160,21 @@ public struct Metal4FusedL2Config: Sendable {
     /// Whether to include distance values in output
     public let includeDistances: Bool
 
-    /// Threadgroup size for kernel dispatch
-    public let threadgroupSize: Int
+    /// Not honoured, and never was. `FusedL2TopKKernel` dispatches its fused kernel with 256 threads per
+    /// threadgroup whatever this holds (`FusedL2TopKRoutePolicyTests.testThreadgroupSizeIsNotHonoured`).
+    /// It is deprecated rather than honoured because the shaders assume complete 32-lane SIMD groups, and
+    /// partial groups are not established anywhere in the library.
+    @available(*, deprecated, message: "Not honoured: FusedL2TopKKernel always dispatches 256 threads per threadgroup, and this value was never read.")
+    public var threadgroupSize: Int { storedThreadgroupSize }
+
+    /// Backing storage for the deprecated `threadgroupSize`, kept so the value still reads back as before.
+    private let storedThreadgroupSize: Int
 
     /// Maximum number of bytes allowed for a materialized distance matrix.
     ///
-    /// This limit is only relevant for the **two-pass fallback** strategies
-    /// (L2Distance -> TopKSelection). The fused kernel (K ≤ 8) does not
-    /// materialize a distance matrix.
+    /// This limit applies to the two-pass routes (distance matrix, then selection). The fused route
+    /// (dimension ≤ 768 and K ≤ 8) materializes no distance matrix and ignores it. A call whose matrix
+    /// would be strictly larger than this takes a chunked route when `enableChunkedFallback` is set.
     public let maxDistanceMatrixBytes: Int
 
     /// Enable chunked processing when the full distance matrix would exceed
@@ -113,19 +188,38 @@ public struct Metal4FusedL2Config: Sendable {
     /// with a dedicated merge kernel. This avoids repeated CPU readback and
     /// sorting work for large datasets.
     ///
-    /// If the merge shader is unavailable (e.g. older precompiled metallib),
-    /// the kernel will automatically fall back to the CPU merge implementation.
+    /// When disabled, each chunk's top-k is read back and merged on the CPU.
+    ///
+    /// The choice is this flag's alone. The merge kernel is required: a shader library without it
+    /// fails `FusedL2TopKKernel.init` instead of merging on the CPU without a word
+    /// (`FusedL2TopKRoutePolicyTests.testInitThrowsWhenTheMergeKernelIsMissing`).
     public let preferGPUMergeInChunkedFallback: Bool
 
     public init(
         includeDistances: Bool = true,
-        threadgroupSize: Int = 256,
         maxDistanceMatrixBytes: Int = 64 * 1024 * 1024,
         enableChunkedFallback: Bool = true,
         preferGPUMergeInChunkedFallback: Bool = true
     ) {
         self.includeDistances = includeDistances
-        self.threadgroupSize = min(threadgroupSize, 256)
+        self.storedThreadgroupSize = FusedL2TopKKernel.fusedThreadsPerThreadgroup
+        self.maxDistanceMatrixBytes = maxDistanceMatrixBytes
+        self.enableChunkedFallback = enableChunkedFallback
+        self.preferGPUMergeInChunkedFallback = preferGPUMergeInChunkedFallback
+    }
+
+    /// The initialiser that takes `threadgroupSize`. The argument has no default here, so a call that
+    /// omits it resolves to the initialiser above.
+    @available(*, deprecated, message: "threadgroupSize is not honoured: FusedL2TopKKernel always dispatches 256 threads per threadgroup. Use the initializer without it.")
+    public init(
+        includeDistances: Bool = true,
+        threadgroupSize: Int,
+        maxDistanceMatrixBytes: Int = 64 * 1024 * 1024,
+        enableChunkedFallback: Bool = true,
+        preferGPUMergeInChunkedFallback: Bool = true
+    ) {
+        self.includeDistances = includeDistances
+        self.storedThreadgroupSize = min(threadgroupSize, FusedL2TopKKernel.fusedThreadsPerThreadgroup)
         self.maxDistanceMatrixBytes = maxDistanceMatrixBytes
         self.enableChunkedFallback = enableChunkedFallback
         self.preferGPUMergeInChunkedFallback = preferGPUMergeInChunkedFallback
@@ -150,6 +244,9 @@ public struct Metal4FusedL2TopKResult: Sendable {
 
     /// K value used
     public let k: Int
+
+    /// The kernel route that produced this result.
+    public let route: FusedL2TopKRoute
 
     /// Extract results for a specific query.
     public func results(for queryIndex: Int) -> [(index: Int, distance: Float)] {
@@ -181,21 +278,37 @@ public struct Metal4FusedL2TopKResult: Sendable {
 
 /// Metal 4 Fused L2 Distance + Top-K Selection kernel.
 ///
-/// Computes L2 distances and selects top-k nearest neighbors in a single pass,
-/// avoiding the memory overhead of materializing the full distance matrix.
+/// Returns the exact `k` nearest dataset rows of every query by squared L2 distance, for 1 to 4,096
+/// dimensions and `k` of 1 to 128.
+///
+/// ## Kernel Routes
+///
+/// One of five kernel routes serves a call (`FusedL2TopKRoute`). `route(for:config:)` says which one
+/// will, and the result's `route` says which one did.
+///
+/// | Shape | Route |
+/// |---|---|
+/// | dimension ≤ 768 and K ≤ 8 | fused: one pass, no distance matrix |
+/// | otherwise, K ≤ 32 | two passes, warp selection |
+/// | otherwise | two passes, standard selection |
+/// | not fused, and the distance matrix exceeds `maxDistanceMatrixBytes` | chunked, with the GPU or the CPU merge |
+///
+/// Only the fused route has the 768-dimension limit, because its shader caches the query in threadgroup
+/// memory. Whether it can serve a shape is `fusedRouteCanServe(dimension:k:)`.
 ///
 /// ## Performance Characteristics
 ///
-/// - **Memory**: O(Q × K) vs O(Q × N) for separate distance + selection
+/// - **Memory**: O(Q × K) on the fused route; O(Q × N) for the distance matrix of a two-pass route,
+///   bounded by `maxDistanceMatrixBytes` on a chunked route
 /// - **Algorithm**: Heap-based selection with O(N log K) complexity per query
-/// - **Chunking**: Supports datasets larger than GPU memory via streaming
+/// - **Chunking**: Datasets whose distance matrix exceeds the guardrail are processed in slices
 ///
 /// ## Usage
 ///
 /// ```swift
 /// let kernel = try await FusedL2TopKKernel(context: context)
 ///
-/// // Single-pass nearest neighbor search
+/// // Nearest neighbor search; the kernel picks the route
 /// let result = try await kernel.findNearestNeighbors(
 ///     queries: queryVectors,
 ///     dataset: datasetVectors,
@@ -220,21 +333,86 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
     private let topKSelectionKernel: TopKSelectionKernel
     private let warpSelectionKernel: WarpOptimizedSelectionKernel
 
-    /// GPU merge kernel for chunked fallback (optional).
+    /// GPU merge kernel of the chunked route.
     ///
-    /// If unavailable (e.g. older metallib), chunked fallback will use CPU merge.
-    private let topKMergeKernel: TopKMergeKernel?
+    /// Required. `ShaderLibraryCompletenessTests` holds every shipped library to the full kernel set, so a
+    /// library without `merge_topk_sorted_kernel` is a packaging fault and `init` throws for it.
+    private let topKMergeKernel: TopKMergeKernel
 
     /// Direct all-pairs L2 pipeline for fallback paths
     private let allPairsL2Pipeline: any MTLComputePipelineState
 
-    // MARK: - Strategy Constants
+    // MARK: - Capability
 
-    /// Hard limit of the current fused shader implementation (K_PRIVATE)
-    private static let fusedMaxK: Int = 8
+    /// Threads per threadgroup of every fused dispatch: the shader's `MAX_TGS`, held equal to it by
+    /// `FusedL2TopKCapabilityTests.testShaderLimitsMatchSwiftCapabilityConstants`.
+    static let fusedThreadsPerThreadgroup: Int = 256
 
-    /// Selection threshold for warp-optimized top-k
-    private static let warpOptimizedMaxK: Int = 32
+    /// Whether the single-pass fused route serves this dimension and `k`.
+    ///
+    /// This is the one place that knows the fused route's limits. The kernel's own router asks it, and so
+    /// should any caller that must choose between the fused-only `encode(into:)` and `execute`.
+    /// Truth table: `FusedL2TopKCapabilityTests.testFusedRouteCanServeTruthTable`.
+    public static func fusedRouteCanServe(dimension: Int, k: Int) -> Bool {
+        dimension >= 1 && dimension <= FusedL2TopKParameters.fusedRouteMaxDimension
+            && k >= 1 && k <= FusedL2TopKParameters.fusedRouteMaxK
+    }
+
+    /// The kernel route `execute` takes for a shape under a configuration.
+    ///
+    /// A pure function of its arguments: it touches no device and never traps, including for shapes whose
+    /// distance matrix size overflows `Int` (`FusedL2TopKCapabilityTests.testRouteQueryDoesNotTrapOnHugeShapes`).
+    ///
+    /// 1. The fused route, when `fusedRouteCanServe`. It materialises no distance matrix, so the guardrail
+    ///    below does not apply to it.
+    /// 2. Otherwise a chunked route, when `config.enableChunkedFallback` is set and the full distance matrix
+    ///    (`numQueries × numDataset × 4` bytes) is strictly larger than `config.maxDistanceMatrixBytes`.
+    ///    `config.preferGPUMergeInChunkedFallback` chooses between the GPU and the CPU merge.
+    /// 3. Otherwise a two-pass route: warp selection up to `Metal4WarpSelectionConfig.maxWarpK`, standard
+    ///    selection above it.
+    public static func route(
+        for parameters: FusedL2TopKParameters,
+        config: Metal4FusedL2Config = .default
+    ) -> FusedL2TopKRoute {
+        let k = Int(parameters.k)
+        if fusedRouteCanServe(dimension: Int(parameters.dimension), k: k) {
+            return .fused
+        }
+
+        if config.enableChunkedFallback {
+            // A size that does not fit in Int is larger than any guardrail.
+            let matrixBytes = distanceMatrixBytes(
+                numQueries: Int(parameters.numQueries), numDataset: Int(parameters.numDataset))
+            if matrixBytes.map({ $0 > config.maxDistanceMatrixBytes }) ?? true {
+                return config.preferGPUMergeInChunkedFallback ? .chunkedGPUMerge : .chunkedCPUMerge
+            }
+        }
+
+        return k <= Metal4WarpSelectionConfig.maxWarpK ? .twoPassWarpSelection : .twoPassStandardSelection
+    }
+
+    /// `numQueries × numDataset × 4`, or nil when the product overflows `Int`.
+    /// Throws `VectorError.bufferAllocationFailed` unless a result buffer of `numQueries × k` four-byte
+    /// slots fits in one buffer of this device.
+    ///
+    /// Every `execute` route calls this before it allocates anything, so a shape whose results cannot be
+    /// held is refused before any other buffer, or any per-query array, exists. The product cannot
+    /// overflow `Int`: `FusedL2TopKParameters.init` bounds `numQueries` by `UInt32.max` and `k` by `maxK`.
+    /// Exercised, under `MTL_DEBUG_LAYER=1`, by the device-limit tests of `FusedL2TopKRoutePolicyTests`
+    /// for the fused route and the GPU-merge route. The CPU-merge route has no such test, because the
+    /// unchecked code would build one Swift array per query before it reached Metal.
+    private func checkResultBufferFits(numQueries: Int, k: Int) throws {
+        let bytes = numQueries * k * MemoryLayout<UInt32>.size
+        guard bytes <= context.device.rawDevice.maxBufferLength else {
+            throw VectorError.bufferAllocationFailed(size: bytes)
+        }
+    }
+
+    private static func distanceMatrixBytes(numQueries: Int, numDataset: Int) -> Int? {
+        let (pairs, pairsOverflow) = numQueries.multipliedReportingOverflow(by: numDataset)
+        let (bytes, bytesOverflow) = pairs.multipliedReportingOverflow(by: MemoryLayout<Float>.size)
+        return (pairsOverflow || bytesOverflow) ? nil : bytes
+    }
 
     /// Matches the Metal `L2DistanceParams` struct layout in L2Distance.metal.
     ///
@@ -266,7 +444,7 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
         }
 
         let device = context.device.rawDevice
-        self.fusedPipeline = try await device.makeComputePipelineState(function: fusedFunc)
+        self.fusedPipeline = try await device.makeComputePipelineStateViaDescriptor(function: fusedFunc)
 
         // All-pairs L2 distance pipeline (used by two-pass fallback paths)
         guard let allPairsL2Func = library.makeFunction(name: "l2_distance_kernel") else {
@@ -274,15 +452,15 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
                 name: "All-pairs L2 distance kernel. Ensure L2Distance.metal is compiled."
             )
         }
-        self.allPairsL2Pipeline = try await device.makeComputePipelineState(function: allPairsL2Func)
+        self.allPairsL2Pipeline = try await device.makeComputePipelineStateViaDescriptor(function: allPairsL2Func)
 
-        // Fallback kernels (used automatically for K > 8)
+        // Selection kernels of the two-pass and chunked routes
         self.topKSelectionKernel = try await TopKSelectionKernel(context: context)
         self.warpSelectionKernel = try await WarpOptimizedSelectionKernel(context: context)
 
-        // Optional GPU merge kernel for chunked fallback (K > 8).
-        // If unavailable (e.g. older precompiled metallib), we fall back to CPU merge.
-        self.topKMergeKernel = try? await TopKMergeKernel(context: context)
+        // GPU merge kernel of the chunked route. Loaded with `try`: a library without it must fail here,
+        // not run every chunked call through the CPU merge unannounced.
+        self.topKMergeKernel = try await TopKMergeKernel(context: context)
     }
 
     // MARK: - Warm Up
@@ -295,14 +473,30 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
 
     /// Encode fused L2 + Top-K into an existing encoder.
     ///
+    /// This entry dispatches the fused single-pass kernel and nothing else, so it serves only the shapes
+    /// `fusedRouteCanServe(dimension:k:)` accepts. For any other shape use `execute`, which routes to an
+    /// exact two-pass kernel route.
+    ///
     /// - Parameters:
     ///   - encoder: The compute command encoder
     ///   - queries: Query vectors buffer [numQueries × dimension]
     ///   - dataset: Dataset vectors buffer [numDataset × dimension]
     ///   - outputIndices: Output buffer for selected indices [numQueries × k]
-    ///   - outputDistances: Optional output buffer for distances [numQueries × k]
+    ///   - outputDistances: Output buffer for distances [numQueries × k], or nil for indices only.
+    ///     The shader declares this buffer and writes it on every call, and Metal API validation aborts
+    ///     on a declared buffer that is left unbound. With nil the kernel therefore binds a
+    ///     scratch buffer of the same size, allocated for this call
+    ///     (`FusedL2TopKRoutePolicyTests.testEncodeWithNilDistancesBindsScratch`, run under
+    ///     `MTL_DEBUG_LAYER=1`).
+    ///     Unverified contract: that scratch buffer outlives the GPU work because the encoder's command
+    ///     buffer retains the resources it uses, which is what `makeCommandBuffer()` gives. A caller
+    ///     encoding into a command buffer made with `makeCommandBufferWithUnretainedReferences()` must
+    ///     pass a buffer here and keep it alive itself.
     ///   - parameters: Kernel parameters
     /// - Returns: Encoding result
+    /// - Throws: `IndexError.invalidInput` when the fused route cannot serve `parameters`, before the
+    ///   encoder is touched (`FusedL2TopKRoutePolicyTests.testEncodeThrowsWhenTheFusedRouteCannotServe`);
+    ///   `VectorError` when the scratch buffer cannot be allocated.
     @discardableResult
     public func encode(
         into encoder: any MTLComputeCommandEncoder,
@@ -311,11 +505,27 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
         outputIndices: any MTLBuffer,
         outputDistances: (any MTLBuffer)?,
         parameters: FusedL2TopKParameters
-    ) -> Metal4EncodingResult {
-        assert(
-            Int(parameters.k) <= Self.fusedMaxK,
-            "fused_l2_topk shader is only guaranteed correct for K <= \(Self.fusedMaxK). Use execute() for K > \(Self.fusedMaxK) (two-pass fallback)."
-        )
+    ) throws -> Metal4EncodingResult {
+        let dimension = Int(parameters.dimension)
+        let k = Int(parameters.k)
+        // This used to be an `assert` on `k` alone, which release builds drop: a release caller with a
+        // larger `k` got an inexact result and no error.
+        guard Self.fusedRouteCanServe(dimension: dimension, k: k) else {
+            throw IndexError.invalidInput(
+                message: "the fused route serves dimension <= \(FusedL2TopKParameters.fusedRouteMaxDimension) and k <= \(FusedL2TopKParameters.fusedRouteMaxK); got dimension \(dimension), k \(k). Use execute(), which routes other shapes to an exact two-pass kernel route."
+            )
+        }
+
+        // Everything that can fail happens before the encoder is touched.
+        let distancesBinding: any MTLBuffer
+        if let outputDistances {
+            distancesBinding = outputDistances
+        } else {
+            // Never read back, so it need not be CPU-visible.
+            let scratchBytes = Int(parameters.numQueries) * k * MemoryLayout<Float>.size
+            distancesBinding = try context.device.rawDevice.makeBufferChecked(
+                length: scratchBytes, options: .storageModePrivate, label: "FusedL2TopK.distances.scratch")
+        }
 
         encoder.setComputePipelineState(fusedPipeline)
         encoder.label = "FusedL2TopK (K=\(parameters.k))"
@@ -324,7 +534,7 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
         encoder.setBuffer(queries, offset: 0, index: 0)
         encoder.setBuffer(dataset, offset: 0, index: 1)
         encoder.setBuffer(outputIndices, offset: 0, index: 2)
-        encoder.setBuffer(outputDistances, offset: 0, index: 3)
+        encoder.setBuffer(distancesBinding, offset: 0, index: 3)
 
         // Bind parameters individually (matching Metal shader signature)
         var paramQ = parameters.numQueries
@@ -337,7 +547,7 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
         encoder.setBytes(&paramK, length: MemoryLayout<UInt32>.size, index: 7)
 
         // Dispatch: one threadgroup per query
-        let threadgroupSize = MTLSize(width: 256, height: 1, depth: 1)
+        let threadgroupSize = MTLSize(width: Self.fusedThreadsPerThreadgroup, height: 1, depth: 1)
         let threadgroups = MTLSize(width: Int(parameters.numQueries), height: 1, depth: 1)
 
         encoder.dispatchThreadgroups(threadgroups, threadsPerThreadgroup: threadgroupSize)
@@ -353,10 +563,23 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
 
     /// Execute fused L2 + Top-K as standalone operation.
     ///
-    /// Automatically selects the optimal strategy based on K:
-    /// - K ≤ 8: Fused single-pass kernel (fastest, no distance matrix)
-    /// - 8 < K ≤ 32: Two-pass with warp-optimized selection
-    /// - K > 32: Two-pass with standard selection
+    /// The kernel route is the one `route(for:config:)` returns for the same arguments, and the result's
+    /// `route` reports it. Every route returns the exact `k` nearest rows under the library's ordering
+    /// (`FusedL2TopKRouteMatrixTests.testExactFixturesMatchTheCPUReferenceOnEveryRoute`):
+    /// - dimension ≤ 768 and `k` ≤ 8: the fused single-pass kernel, with no distance matrix
+    /// - otherwise, `k` ≤ 32: two passes with warp selection
+    /// - otherwise: two passes with standard selection
+    /// - for any shape the fused kernel does not serve, a chunked route instead when the distance matrix
+    ///   would exceed `config.maxDistanceMatrixBytes`
+    ///
+    /// The fused kernel and the two-pass distance kernel sum the squared differences in different orders,
+    /// so the same pair can get two Float32 distances that differ in their last bits depending on the
+    /// route. Each is within `(dimension + 2) × 2^-24`, relative, of the true value as long as nothing
+    /// overflows or underflows on the way
+    /// (`FusedL2TopKRouteMatrixTests.testRandomInputsMatchADoubleReferenceWithinTheSummationBound`, with
+    /// coordinates drawn from −1...1). That condition matters: two rows that differ by 1e-20 in one
+    /// coordinate are at a true squared distance of 1e-40, which Float32 arithmetic on the GPU flushes
+    /// to 0.
     ///
     /// - Parameters:
     ///   - queries: Query vectors buffer
@@ -375,22 +598,16 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
         let dimension = Int(parameters.dimension)
         let k = Int(parameters.k)
 
-        // Strategy selection
-        if k <= Self.fusedMaxK {
-            // Fused shader path (fastest, no distance matrix)
+        switch Self.route(for: parameters, config: config) {
+        case .fused:
             return try await executeFusedDirect(
                 queries: queries,
                 dataset: dataset,
                 parameters: parameters,
                 config: config
             )
-        }
 
-        // Two-pass fallback paths
-        let distanceMatrixBytes = numQueries * numDataset * MemoryLayout<Float>.size
-        let shouldChunk = config.enableChunkedFallback && distanceMatrixBytes > config.maxDistanceMatrixBytes
-
-        if shouldChunk {
+        case .chunkedGPUMerge, .chunkedCPUMerge:
             return try await executeChunkedTwoPass(
                 queries: queries,
                 dataset: dataset,
@@ -401,29 +618,31 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
                 maxDistanceMatrixBytes: config.maxDistanceMatrixBytes,
                 config: config
             )
-        }
 
-        if k <= Self.warpOptimizedMaxK {
-            return try await executeTwoPassWarp(
+        case .twoPassWarpSelection:
+            return try await executeTwoPass(
                 queries: queries,
                 dataset: dataset,
                 numQueries: numQueries,
                 numDataset: numDataset,
                 dimension: dimension,
                 k: k,
+                selection: .warp,
+                config: config
+            )
+
+        case .twoPassStandardSelection:
+            return try await executeTwoPass(
+                queries: queries,
+                dataset: dataset,
+                numQueries: numQueries,
+                numDataset: numDataset,
+                dimension: dimension,
+                k: k,
+                selection: .standard,
                 config: config
             )
         }
-
-        return try await executeTwoPassStandard(
-            queries: queries,
-            dataset: dataset,
-            numQueries: numQueries,
-            numDataset: numDataset,
-            dimension: dimension,
-            k: k,
-            config: config
-        )
     }
 
     // MARK: - High-Level API
@@ -456,23 +675,12 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
         let flatQueries = queries.flatMap { $0 }
         let flatDataset = dataset.flatMap { $0 }
 
-        guard let queryBuffer = device.makeBuffer(
-            bytes: flatQueries,
-            length: flatQueries.count * MemoryLayout<Float>.size,
-            options: .storageModeShared
-        ) else {
-            throw VectorError.bufferAllocationFailed(size: flatQueries.count * MemoryLayout<Float>.size)
-        }
-        queryBuffer.label = "FusedL2TopK.queries"
-
-        guard let datasetBuffer = device.makeBuffer(
-            bytes: flatDataset,
-            length: flatDataset.count * MemoryLayout<Float>.size,
-            options: .storageModeShared
-        ) else {
-            throw VectorError.bufferAllocationFailed(size: flatDataset.count * MemoryLayout<Float>.size)
-        }
-        datasetBuffer.label = "FusedL2TopK.dataset"
+        let queryBuffer = try device.makeBufferChecked(
+            bytes: flatQueries, length: flatQueries.count * MemoryLayout<Float>.size,
+            options: .storageModeShared, label: "FusedL2TopK.queries")
+        let datasetBuffer = try device.makeBufferChecked(
+            bytes: flatDataset, length: flatDataset.count * MemoryLayout<Float>.size,
+            options: .storageModeShared, label: "FusedL2TopK.dataset")
 
         let parameters = try FusedL2TopKParameters(
             numQueries: queries.count,
@@ -532,6 +740,12 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
 
     /// Process large dataset in chunks for datasets exceeding GPU memory.
     ///
+    /// `chunkSize` rows become a distance-matrix limit of `queryCount × chunkSize × 4` bytes, and the call
+    /// goes through `execute` with that limit, so the route is still the router's: a shape the fused
+    /// kernel serves stays fused, and anything else is chunked with the GPU merge when its distance matrix
+    /// is larger than the limit. The result's `route` says which
+    /// (`FusedL2TopKRoutePolicyTests.testChunkedEntryFollowsTheRouterAndMatchesTheReference`).
+    ///
     /// - Parameters:
     ///   - queries: Query vectors buffer
     ///   - dataset: Dataset vectors buffer
@@ -539,8 +753,11 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
     ///   - datasetCount: Total number of dataset vectors
     ///   - dimension: Vector dimension
     ///   - k: Number of nearest neighbors
-    ///   - chunkSize: Vectors to process per chunk
+    ///   - chunkSize: Vectors to process per chunk. A value so large that the byte limit overflows `Int`
+    ///     means no limit.
     /// - Returns: Final top-k results
+    /// - Throws: `VectorError.invalidInput` when `chunkSize` is below 1; `IndexError.invalidInput` for a
+    ///   shape `FusedL2TopKParameters` refuses.
     public func chunkedFindNearestNeighbors(
         queries: any MTLBuffer,
         dataset: any MTLBuffer,
@@ -550,8 +767,10 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
         k: Int,
         chunkSize: Int = 100_000
     ) async throws -> Metal4FusedL2TopKResult {
-        // Uses the robust chunked two-pass fallback:
-        //   L2Distance (per chunk) -> Selection (per chunk) -> CPU merge.
+        // A chunk of no rows used to become a 1-byte limit: one command buffer per dataset row, no error.
+        guard chunkSize >= 1 else {
+            throw VectorError.invalidInput("chunkSize must be at least 1 row, got \(chunkSize)")
+        }
         let params = try FusedL2TopKParameters(
             numQueries: queryCount,
             numDataset: datasetCount,
@@ -560,8 +779,9 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
         )
 
         // Convert chunkSize into a byte limit for the distance matrix:
-        // distanceBytesPerChunk = Q * chunkSize * sizeof(Float)
-        let maxBytes = max(1, queryCount * chunkSize * MemoryLayout<Float>.size)
+        // distanceBytesPerChunk = Q * chunkSize * sizeof(Float). The product used to be unchecked and
+        // trapped for a large chunkSize; one that overflows is no limit.
+        let maxBytes = Self.distanceMatrixBytes(numQueries: queryCount, numDataset: chunkSize) ?? Int.max
 
         return try await execute(
             queries: queries,
@@ -569,7 +789,6 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
             parameters: params,
             config: Metal4FusedL2Config(
                 includeDistances: true,
-                threadgroupSize: 256,
                 maxDistanceMatrixBytes: maxBytes,
                 enableChunkedFallback: true
             )
@@ -589,26 +808,22 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
         let k = Int(parameters.k)
 
         // Allocate outputs
+        try checkResultBufferFits(numQueries: numQueries, k: k)
         let indicesSize = numQueries * k * MemoryLayout<UInt32>.size
-        guard let indicesBuffer = device.makeBuffer(length: indicesSize, options: .storageModeShared) else {
-            throw VectorError.bufferAllocationFailed(size: indicesSize)
-        }
-        indicesBuffer.label = "FusedL2TopK.indices"
+        let indicesBuffer = try device.makeBufferChecked(
+            length: indicesSize, options: .storageModeShared, label: "FusedL2TopK.indices")
 
-        let distancesBuffer: (any MTLBuffer)?
-        if config.includeDistances {
-            let distancesSize = numQueries * k * MemoryLayout<Float>.size
-            guard let buffer = device.makeBuffer(length: distancesSize, options: .storageModeShared) else {
-                throw VectorError.bufferAllocationFailed(size: distancesSize)
-            }
-            buffer.label = "FusedL2TopK.distances"
-            distancesBuffer = buffer
-        } else {
-            distancesBuffer = nil
-        }
+        // The fused shader declares a distances buffer, so one is always bound, whether or not the
+        // caller wants distances back: an unbound declared buffer aborts under Metal API validation
+        // (FusedL2TopKRoutePolicyTests.testFusedRouteWithoutDistancesBindsDistances, run under
+        // MTL_DEBUG_LAYER=1). It is full size, numQueries × k, so the shader cannot write past it, and
+        // this function holds it until the GPU work has finished.
+        let distancesSize = numQueries * k * MemoryLayout<Float>.size
+        let distancesBuffer = try device.makeBufferChecked(
+            length: distancesSize, options: .storageModeShared, label: "FusedL2TopK.distances")
 
         try await context.executeAndWait { [self] _, encoder in
-            self.encode(
+            try self.encode(
                 into: encoder,
                 queries: queries,
                 dataset: dataset,
@@ -620,51 +835,10 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
 
         return Metal4FusedL2TopKResult(
             indices: indicesBuffer,
-            distances: distancesBuffer,
+            distances: config.includeDistances ? distancesBuffer : nil,
             numQueries: numQueries,
-            k: k
-        )
-    }
-
-    private func executeTwoPassWarp(
-        queries: any MTLBuffer,
-        dataset: any MTLBuffer,
-        numQueries: Int,
-        numDataset: Int,
-        dimension: Int,
-        k: Int,
-        config: Metal4FusedL2Config
-    ) async throws -> Metal4FusedL2TopKResult {
-        try await executeTwoPass(
-            queries: queries,
-            dataset: dataset,
-            numQueries: numQueries,
-            numDataset: numDataset,
-            dimension: dimension,
             k: k,
-            selection: .warp,
-            config: config
-        )
-    }
-
-    private func executeTwoPassStandard(
-        queries: any MTLBuffer,
-        dataset: any MTLBuffer,
-        numQueries: Int,
-        numDataset: Int,
-        dimension: Int,
-        k: Int,
-        config: Metal4FusedL2Config
-    ) async throws -> Metal4FusedL2TopKResult {
-        try await executeTwoPass(
-            queries: queries,
-            dataset: dataset,
-            numQueries: numQueries,
-            numDataset: numDataset,
-            dimension: dimension,
-            k: k,
-            selection: .standard,
-            config: config
+            route: .fused
         )
     }
 
@@ -684,24 +858,41 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
         config: Metal4FusedL2Config
     ) async throws -> Metal4FusedL2TopKResult {
         let device = context.device.rawDevice
-        let actualK = min(k, FusedL2TopKParameters.maxK)
+        // `k` is served as asked. `FusedL2TopKParameters.init` has already refused a `k` above `maxK`;
+        // clamping it here would return fewer neighbours as if they were the answer
+        // (CapabilitySourceScanTests.testNoRequestIsClampedToACapabilityConstant).
 
-        // Allocate full distance matrix (guarded by strategy selector)
-        let distancesSize = numQueries * numDataset * MemoryLayout<Float>.size
-        guard let distanceMatrix = device.makeBuffer(length: distancesSize, options: .storageModeShared) else {
-            throw VectorError.bufferAllocationFailed(size: distancesSize)
+        // A shape whose results no buffer of this device can hold is refused before anything is allocated.
+        try checkResultBufferFits(numQueries: numQueries, k: k)
+
+        // The full distance matrix is the one allocation here that grows with numQueries × numDataset.
+        // Refuse a size that overflows Int, or that no buffer on this device can hold, before allocating
+        // or encoding anything. The multiplication used to trap
+        // (FusedL2TopKRoutePolicyTests.testUnchunkedRouteThrowsWhenTheDistanceMatrixSizeOverflows).
+        // An over-length request is two different things. Without Metal API validation it returns nil,
+        // which the allocation below already turned into this same error. With validation on it aborts
+        // the process ("newBufferWith*:length … must not exceed …"), and it is the device-limit half of
+        // this guard that prevents that
+        // (FusedL2TopKRoutePolicyTests.testUnchunkedRouteThrowsWhenTheDistanceMatrixExceedsTheDeviceBufferLimit,
+        // which for that reason can only fail under MTL_DEBUG_LAYER=1).
+        // Every allocation in this file now goes through `MTLDevice.makeBufferChecked`, which makes the
+        // device-limit half of this check for each of them (`BufferAllocationScanTests` keeps it so). This
+        // guard stays for the half that helper cannot make: a byte count that does not fit in `Int`.
+        guard let distancesSize = Self.distanceMatrixBytes(numQueries: numQueries, numDataset: numDataset),
+              distancesSize <= device.maxBufferLength else {
+            throw VectorError.bufferAllocationFailed(
+                size: Self.distanceMatrixBytes(numQueries: numQueries, numDataset: numDataset) ?? Int.max)
         }
-        distanceMatrix.label = "FusedL2TopK.fallback.distances"
+        let distanceMatrix = try device.makeBufferChecked(
+            length: distancesSize, options: .storageModeShared, label: "FusedL2TopK.fallback.distances")
 
         // Allocate top-k outputs
-        let outIndicesSize = numQueries * actualK * MemoryLayout<UInt32>.size
-        let outValuesSize = numQueries * actualK * MemoryLayout<Float>.size
-        guard let outIndices = device.makeBuffer(length: outIndicesSize, options: .storageModeShared),
-              let outValues = device.makeBuffer(length: outValuesSize, options: .storageModeShared) else {
-            throw VectorError.bufferAllocationFailed(size: outIndicesSize + outValuesSize)
-        }
-        outIndices.label = "FusedL2TopK.fallback.indices"
-        outValues.label = "FusedL2TopK.fallback.values"
+        let outIndicesSize = numQueries * k * MemoryLayout<UInt32>.size
+        let outValuesSize = numQueries * k * MemoryLayout<Float>.size
+        let outIndices = try device.makeBufferChecked(
+            length: outIndicesSize, options: .storageModeShared, label: "FusedL2TopK.fallback.indices")
+        let outValues = try device.makeBufferChecked(
+            length: outValuesSize, options: .storageModeShared, label: "FusedL2TopK.fallback.values")
 
         try await context.executeAndWait { [self] _, encoder in
             // 1) Distance matrix
@@ -721,21 +912,25 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
             // 3) Select top-k per query
             switch selection {
             case .warp:
-                self.warpSelectionKernel.encode(
+                // `encodeWarp` by name, here and in the chunked route. The auto-routing `encode` would
+                // pick batch_select_k_nearest_* for k above 32; this kernel sends those k to
+                // TopKSelectionKernel instead, so none of its routes dispatches that pair
+                // (CapabilitySourceScanTests.testFusedKernelSelectsThroughEncodeWarpOnly).
+                try self.warpSelectionKernel.encodeWarp(
                     into: encoder,
                     distances: distanceMatrix,
                     outputIndices: outIndices,
                     outputValues: outValues,
                     queryCount: numQueries,
                     candidateCount: numDataset,
-                    k: actualK,
+                    k: k,
                     mode: .ascending
                 )
             case .standard:
                 let topKParams = TopKParameters(
                     batchSize: numQueries,
                     numElements: numDataset,
-                    k: actualK,
+                    k: k,
                     mode: .minimum,
                     sorted: true
                 )
@@ -753,7 +948,8 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
             indices: outIndices,
             distances: config.includeDistances ? outValues : nil,
             numQueries: numQueries,
-            k: actualK
+            k: k,
+            route: selection == .warp ? .twoPassWarpSelection : .twoPassStandardSelection
         )
     }
 
@@ -773,36 +969,38 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
         config: Metal4FusedL2Config
     ) async throws -> Metal4FusedL2TopKResult {
         let device = context.device.rawDevice
-        let actualK = min(k, FusedL2TopKParameters.maxK)
+
+        // A shape whose results no buffer of this device can hold is refused here, before the running
+        // buffers of the GPU merge and before the per-query arrays of the CPU merge are built.
+        try checkResultBufferFits(numQueries: numQueries, k: k)
 
         // Compute chunk size from guardrail: Q * chunkSize * sizeof(Float) <= maxDistanceMatrixBytes
         let bytesPerCandidate = max(1, numQueries * MemoryLayout<Float>.size)
         let maxCandidatesPerChunk = max(1, maxDistanceMatrixBytes / bytesPerCandidate)
         let chunkSize = min(numDataset, maxCandidatesPerChunk)
 
-        let selectionKind: TwoPassSelectionKind = (actualK <= Self.warpOptimizedMaxK) ? .warp : .standard
+        let selectionKind: TwoPassSelectionKind = (k <= Metal4WarpSelectionConfig.maxWarpK) ? .warp : .standard
         let sentinel: UInt32 = 0xFFFF_FFFF
 
         // =====================================================================
         // GPU Merge Path: Maintain running top-k on GPU, merge without CPU readback
         // =====================================================================
-        if config.preferGPUMergeInChunkedFallback, let mergeKernel = self.topKMergeKernel {
-            let runningIdxBytes = numQueries * actualK * MemoryLayout<UInt32>.size
-            let runningDistBytes = numQueries * actualK * MemoryLayout<Float>.size
+        if config.preferGPUMergeInChunkedFallback {
+            let mergeKernel = self.topKMergeKernel
+            let runningIdxBytes = numQueries * k * MemoryLayout<UInt32>.size
+            let runningDistBytes = numQueries * k * MemoryLayout<Float>.size
 
-            guard let indicesA = device.makeBuffer(length: runningIdxBytes, options: .storageModeShared),
-                  let distancesA = device.makeBuffer(length: runningDistBytes, options: .storageModeShared),
-                  let indicesB = device.makeBuffer(length: runningIdxBytes, options: .storageModeShared),
-                  let distancesB = device.makeBuffer(length: runningDistBytes, options: .storageModeShared) else {
-                throw VectorError.bufferAllocationFailed(size: runningIdxBytes + runningDistBytes)
-            }
-            indicesA.label = "FusedL2TopK.chunked.running.indices[A]"
-            distancesA.label = "FusedL2TopK.chunked.running.distances[A]"
-            indicesB.label = "FusedL2TopK.chunked.running.indices[B]"
-            distancesB.label = "FusedL2TopK.chunked.running.distances[B]"
+            let indicesA = try device.makeBufferChecked(
+                length: runningIdxBytes, options: .storageModeShared, label: "FusedL2TopK.chunked.running.indices[A]")
+            let distancesA = try device.makeBufferChecked(
+                length: runningDistBytes, options: .storageModeShared, label: "FusedL2TopK.chunked.running.distances[A]")
+            let indicesB = try device.makeBufferChecked(
+                length: runningIdxBytes, options: .storageModeShared, label: "FusedL2TopK.chunked.running.indices[B]")
+            let distancesB = try device.makeBufferChecked(
+                length: runningDistBytes, options: .storageModeShared, label: "FusedL2TopK.chunked.running.distances[B]")
 
             // Initialize running buffers to sentinel/+infinity so the first merge works
-            let initCount = numQueries * actualK
+            let initCount = numQueries * k
             let initIdxA = indicesA.contents().bindMemory(to: UInt32.self, capacity: initCount)
             let initDistA = distancesA.contents().bindMemory(to: Float.self, capacity: initCount)
             let initIdxB = indicesB.contents().bindMemory(to: UInt32.self, capacity: initCount)
@@ -822,29 +1020,26 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
             var chunkStart = 0
             while chunkStart < numDataset {
                 let thisChunkSize = min(chunkSize, numDataset - chunkStart)
-                let chunkK = min(actualK, thisChunkSize)
+                let chunkK = min(k, thisChunkSize)
 
                 // Per-chunk distance matrix
                 let distanceBytes = numQueries * thisChunkSize * MemoryLayout<Float>.size
-                guard let distanceMatrix = device.makeBuffer(length: distanceBytes, options: .storageModeShared) else {
-                    throw VectorError.bufferAllocationFailed(size: distanceBytes)
-                }
-                distanceMatrix.label = "FusedL2TopK.chunked.distances[\(chunkStart)..<\(chunkStart + thisChunkSize)]"
+                let distanceMatrix = try device.makeBufferChecked(
+                    length: distanceBytes, options: .storageModeShared,
+                    label: "FusedL2TopK.chunked.distances[\(chunkStart)..<\(chunkStart + thisChunkSize)]")
 
                 // Per-chunk top-k outputs (chunk-local indices)
                 let outIndicesBytes = numQueries * chunkK * MemoryLayout<UInt32>.size
                 let outValuesBytes = numQueries * chunkK * MemoryLayout<Float>.size
-                guard let chunkIndices = device.makeBuffer(length: outIndicesBytes, options: .storageModeShared),
-                      let chunkValues = device.makeBuffer(length: outValuesBytes, options: .storageModeShared) else {
-                    throw VectorError.bufferAllocationFailed(size: outIndicesBytes + outValuesBytes)
-                }
-                chunkIndices.label = "FusedL2TopK.chunked.chunkIndices"
-                chunkValues.label = "FusedL2TopK.chunked.chunkValues"
+                let chunkIndices = try device.makeBufferChecked(
+                    length: outIndicesBytes, options: .storageModeShared, label: "FusedL2TopK.chunked.chunkIndices")
+                let chunkValues = try device.makeBufferChecked(
+                    length: outValuesBytes, options: .storageModeShared, label: "FusedL2TopK.chunked.chunkValues")
 
                 let databaseOffsetBytes = chunkStart * dimension * MemoryLayout<Float>.size
                 let mergeParams = TopKMergeParameters(
                     numQueries: numQueries,
-                    k: actualK,
+                    k: k,
                     chunkK: chunkK,
                     chunkBase: chunkStart
                 )
@@ -873,7 +1068,7 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
                     // 2) Top-k within this chunk
                     switch selectionKind {
                     case .warp:
-                        self.warpSelectionKernel.encode(
+                        try self.warpSelectionKernel.encodeWarp(
                             into: encoder,
                             distances: distanceMatrix,
                             outputIndices: chunkIndices,
@@ -926,41 +1121,39 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
                 indices: runningIndices,
                 distances: config.includeDistances ? runningDistances : nil,
                 numQueries: numQueries,
-                k: actualK
+                k: k,
+                route: .chunkedGPUMerge
             )
         }
 
         // =====================================================================
-        // CPU Merge Path: Fallback when GPU merge is unavailable or disabled
+        // CPU Merge Path: taken only when the configuration switches the GPU merge off
         // =====================================================================
 
         // CPU-side running top-k per query (k ≤ 128)
         var best: [[TopKPair]] = Array(repeating: [], count: numQueries)
         for q in 0..<numQueries {
-            best[q].reserveCapacity(actualK)
+            best[q].reserveCapacity(k)
         }
 
         var chunkStart = 0
         while chunkStart < numDataset {
             let thisChunkSize = min(chunkSize, numDataset - chunkStart)
-            let chunkK = min(actualK, thisChunkSize)
+            let chunkK = min(k, thisChunkSize)
 
             // Per-chunk distance matrix
             let distanceBytes = numQueries * thisChunkSize * MemoryLayout<Float>.size
-            guard let distanceMatrix = device.makeBuffer(length: distanceBytes, options: .storageModeShared) else {
-                throw VectorError.bufferAllocationFailed(size: distanceBytes)
-            }
-            distanceMatrix.label = "FusedL2TopK.chunked.distances[\(chunkStart)..<\(chunkStart + thisChunkSize)]"
+            let distanceMatrix = try device.makeBufferChecked(
+                length: distanceBytes, options: .storageModeShared,
+                label: "FusedL2TopK.chunked.distances[\(chunkStart)..<\(chunkStart + thisChunkSize)]")
 
             // Per-chunk top-k outputs
             let outIndicesBytes = numQueries * chunkK * MemoryLayout<UInt32>.size
             let outValuesBytes = numQueries * chunkK * MemoryLayout<Float>.size
-            guard let outIndices = device.makeBuffer(length: outIndicesBytes, options: .storageModeShared),
-                  let outValues = device.makeBuffer(length: outValuesBytes, options: .storageModeShared) else {
-                throw VectorError.bufferAllocationFailed(size: outIndicesBytes + outValuesBytes)
-            }
-            outIndices.label = "FusedL2TopK.chunked.indices"
-            outValues.label = "FusedL2TopK.chunked.values"
+            let outIndices = try device.makeBufferChecked(
+                length: outIndicesBytes, options: .storageModeShared, label: "FusedL2TopK.chunked.indices")
+            let outValues = try device.makeBufferChecked(
+                length: outValuesBytes, options: .storageModeShared, label: "FusedL2TopK.chunked.values")
 
             let databaseOffsetBytes = chunkStart * dimension * MemoryLayout<Float>.size
 
@@ -982,7 +1175,7 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
                 // 2) Top-k within this chunk
                 switch selectionKind {
                 case .warp:
-                    self.warpSelectionKernel.encode(
+                    try self.warpSelectionKernel.encodeWarp(
                         into: encoder,
                         distances: distanceMatrix,
                         outputIndices: outIndices,
@@ -1037,8 +1230,8 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
                     if !aNaN && $0.distance != $1.distance { return $0.distance < $1.distance }
                     return $0.index < $1.index
                 }
-                if merged.count > actualK {
-                    merged.removeLast(merged.count - actualK)
+                if merged.count > k {
+                    merged.removeLast(merged.count - k)
                 }
                 best[q] = merged
             }
@@ -1047,31 +1240,26 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
         }
 
         // Materialize final outputs
-        let finalIndicesBytes = numQueries * actualK * MemoryLayout<UInt32>.size
-        guard let finalIndices = device.makeBuffer(length: finalIndicesBytes, options: .storageModeShared) else {
-            throw VectorError.bufferAllocationFailed(size: finalIndicesBytes)
-        }
-        finalIndices.label = "FusedL2TopK.chunked.final.indices"
+        let finalIndicesBytes = numQueries * k * MemoryLayout<UInt32>.size
+        let finalIndices = try device.makeBufferChecked(
+            length: finalIndicesBytes, options: .storageModeShared, label: "FusedL2TopK.chunked.final.indices")
 
         let finalDistances: (any MTLBuffer)?
         if config.includeDistances {
-            let finalDistancesBytes = numQueries * actualK * MemoryLayout<Float>.size
-            guard let buf = device.makeBuffer(length: finalDistancesBytes, options: .storageModeShared) else {
-                throw VectorError.bufferAllocationFailed(size: finalDistancesBytes)
-            }
-            buf.label = "FusedL2TopK.chunked.final.distances"
-            finalDistances = buf
+            let finalDistancesBytes = numQueries * k * MemoryLayout<Float>.size
+            finalDistances = try device.makeBufferChecked(
+                length: finalDistancesBytes, options: .storageModeShared, label: "FusedL2TopK.chunked.final.distances")
         } else {
             finalDistances = nil
         }
 
-        let outIdx = finalIndices.contents().bindMemory(to: UInt32.self, capacity: numQueries * actualK)
-        let outDist = finalDistances?.contents().bindMemory(to: Float.self, capacity: numQueries * actualK)
+        let outIdx = finalIndices.contents().bindMemory(to: UInt32.self, capacity: numQueries * k)
+        let outDist = finalDistances?.contents().bindMemory(to: Float.self, capacity: numQueries * k)
 
         for q in 0..<numQueries {
-            let rowBase = q * actualK
+            let rowBase = q * k
             let row = best[q]
-            for i in 0..<actualK {
+            for i in 0..<k {
                 if i < row.count {
                     outIdx[rowBase + i] = row[i].index
                     if let outDist {
@@ -1090,7 +1278,8 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
             indices: finalIndices,
             distances: finalDistances,
             numQueries: numQueries,
-            k: actualK
+            k: k,
+            route: .chunkedCPUMerge
         )
     }
 
@@ -1098,7 +1287,7 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
 
     /// Encode all-pairs L2 distance computation using the legacy shader.
     ///
-    /// This is used by the two-pass fallback when K > `fusedMaxK`. The shader
+    /// This is used by the two-pass and chunked routes, which serve whatever the fused route cannot. The shader
     /// computes squared L2 distances for every (query, database) pair and writes
     /// a full `[numQueries x numDatabase]` distance matrix.
     ///
@@ -1163,10 +1352,7 @@ public final class FusedL2TopKKernel: @unchecked Sendable, Metal4Kernel {
         let totalCount = vectors.count * dimension
         let byteSize = totalCount * MemoryLayout<Float>.size
 
-        guard let buffer = device.makeBuffer(length: byteSize, options: .storageModeShared) else {
-            throw VectorError.bufferAllocationFailed(size: byteSize)
-        }
-        buffer.label = label
+        let buffer = try device.makeBufferChecked(length: byteSize, options: .storageModeShared, label: label)
 
         let destination = buffer.contents().bindMemory(to: Float.self, capacity: totalCount)
         for (i, vector) in vectors.enumerated() {

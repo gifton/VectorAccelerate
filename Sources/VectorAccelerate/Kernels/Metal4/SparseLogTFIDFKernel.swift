@@ -184,9 +184,9 @@ public final class SparseLogTFIDFKernel: @unchecked Sendable, Metal4Kernel, Fusi
         }
 
         let device = context.device.rawDevice
-        self.ctfidfPipeline = try await device.makeComputePipelineState(function: ctfidfFunc)
-        self.ctfidfVectorizedPipeline = try await device.makeComputePipelineState(function: ctfidfVecFunc)
-        self.topKPipeline = try await device.makeComputePipelineState(function: topKFunc)
+        self.ctfidfPipeline = try await device.makeComputePipelineStateViaDescriptor(function: ctfidfFunc)
+        self.ctfidfVectorizedPipeline = try await device.makeComputePipelineStateViaDescriptor(function: ctfidfVecFunc)
+        self.topKPipeline = try await device.makeComputePipelineStateViaDescriptor(function: topKFunc)
     }
 
     // MARK: - Warm Up

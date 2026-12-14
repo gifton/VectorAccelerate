@@ -166,7 +166,7 @@ public struct IVFListStructure: Sendable {
 
     /// Get the count of vectors in a specific list.
     public func listCount(at index: Int) -> Int {
-        guard index < numLists else { return 0 }
+        guard index >= 0, index < numLists else { return 0 }
         let offsets = listOffsets.contents().bindMemory(to: UInt32.self, capacity: numLists + 1)
         return Int(offsets[index + 1]) - Int(offsets[index])
     }
@@ -246,6 +246,10 @@ public struct IVFMergeShaderArgs: Sendable {
 // MARK: - IVF Search Result
 
 /// Result from IVF search operation.
+///
+/// Retains the pool leases of its two buffers for the result's lifetime
+/// (`FusedRouteCallerTests.testSearchResultKeepsItsBuffersOutOfThePool`).
+/// Keep the result alive while using either buffer; retaining just a buffer does not retain its lease.
 public struct IVFSearchResult: Sendable {
     /// Indices of nearest neighbors [numQueries × k]
     public let indices: any MTLBuffer
@@ -265,9 +269,18 @@ public struct IVFSearchResult: Sendable {
     /// Breakdown of phase timings (if profiling enabled)
     public let phaseTimings: IVFPhaseTimings?
 
+    /// The kernel route that served coarse quantisation: `.fused` when it shared one encoder with the list
+    /// search, otherwise the route `FusedL2TopKKernel.execute` took for it
+    /// (`FusedRouteCallerTests.testIVFCoarsePathFollowsTheCapabilityQuery`).
+    public let coarseQuantizationRoute: FusedL2TopKRoute
+
+    // Keeping the raw buffers alone would let BufferToken.deinit return their storage to the pool.
+    let indicesLease: BufferToken
+    let distancesLease: BufferToken
+
     /// Extract results for a specific query.
     public func results(for queryIndex: Int) -> [(index: Int, distance: Float)] {
-        guard queryIndex < numQueries else { return [] }
+        guard queryIndex >= 0, queryIndex < numQueries else { return [] }
 
         let offset = queryIndex * k
         let indexPtr = indices.contents().bindMemory(to: UInt32.self, capacity: numQueries * k)
@@ -327,9 +340,12 @@ public struct IVFCoarseResult: Sendable {
     /// Number of lists probed per query
     public let nprobe: Int
 
+    /// The kernel route `FusedL2TopKKernel.execute` took to find the centroids.
+    public let route: FusedL2TopKRoute
+
     /// Get selected lists for a query.
     public func selectedLists(for queryIndex: Int) -> [Int] {
-        guard queryIndex < numQueries else { return [] }
+        guard queryIndex >= 0, queryIndex < numQueries else { return [] }
 
         let offset = queryIndex * nprobe
         let indexPtr = listIndices.contents().bindMemory(to: UInt32.self, capacity: numQueries * nprobe)

@@ -1388,11 +1388,40 @@ final class IVFValidationTests: XCTestCase {
     // MARK: - 6. Dimension & Scale Variations
 
     /// Test common embedding dimensions
+    ///
+    /// Rewritten on purpose (consumer port, work order item 3.1). Until the 768-dimension limit moved to
+    /// the fused kernel route, this test asserted that an IVF search at 1,024 or 1,536 dimensions was
+    /// REJECTED with an error naming 768: coarse quantization went through a parameter type that refused
+    /// every dimension above 768. Coarse quantization above 768 dimensions is now served by a two-pass
+    /// route, so those dimensions are held to the same exact oracle as the rest. 2,048, 2,049 and 4,096 are
+    /// added because the list-search kernel caches the query up to 2,048 dimensions and reads it from the
+    /// device buffer above that, a branch no search could reach while the coarse step threw.
+    ///
+    /// What this oracle sees and does not see. Every list is probed (nprobe = nlist), so a search is
+    /// exact and the expected rows need no knowledge of the trained centroids; the price is that a wrong
+    /// coarse ranking that still names all four lists goes unnoticed. Coarse ranking is held to an exact
+    /// reference in `FusedRouteCallerTests` (the planted `IVFExactFixture`), on a hand-built structure.
     func testCommonEmbeddingDimensions() async throws {
+        let context = try await Metal4Context()
+        try await assertExactIVFIndexSearch(
+            dimensions: [64, 128, 256, 384, 512, 768, 1024, 1536, 2048, 2049, 4096], context: context, "default library")
+    }
+
+    /// The same oracle above 768 dimensions on every library the build ships, through the index's own
+    /// entries (`insert`, `train`, single and batch `search`), which is the path a consumer takes.
+    func testIndexIVFSearchAbove768DimensionsOnEveryShippedLibrary() async throws {
+        try await ShippedKernelContexts.forEach { context, library in
+            try await self.assertExactIVFIndexSearch(dimensions: [769, 1024, 2048, 2049, 4096], context: context, library)
+        }
+    }
+
+    private func assertExactIVFIndexSearch(
+        dimensions: [Int], context: Metal4Context, _ label: String,
+        file: StaticString = #filePath, line: UInt = #line
+    ) async throws {
         // Nonzero data throughout each dimension catches truncated row strides/tails.
         // Full probing makes exact top-K the oracle, avoiding a loose recall threshold.
-        let context = try await Metal4Context()
-        for dimension in [64, 128, 256, 384, 512, 768, 1024, 1536] {
+        for dimension in dimensions {
             let base = membershipDataset()
             let vectors = base.enumerated().map { i, prefix -> [Float] in
                 var vector = prefix
@@ -1407,33 +1436,22 @@ final class IVFValidationTests: XCTestCase {
             var queries = [vectors[3], vectors[24]]
             queries[0][dimension - 1] += 0.2
             queries[1][0] += 1.25
-            if dimension > 768 {
-                // The current fused coarse-quantizer path retains its 768-D cap.
-                // These advertised embedding sizes must reject, never return partial data.
-                for batched in [false, true] {
-                    do {
-                        if batched { _ = try await index.search(queries: queries, k: 5) }
-                        else { _ = try await index.search(query: queries[0], k: 5) }
-                        XCTFail("Accepted unsupported fused dimension \(dimension)")
-                    } catch let error as IndexError {
-                        guard case .invalidInput(let message) = error else { throw error }
-                        XCTAssertTrue(message.contains("dimension \(dimension)"))
-                        XCTAssertTrue(message.contains("768"))
-                    }
-                }
-                continue
-            }
+            // Up to 768 dimensions the tolerance is the one this test has always used. Above it the
+            // tolerance is the stated bound for a Float32 sum of `dimension` squared differences,
+            // (dimension + 2) × 2^-24 relative, not a figure tuned to what the kernel happens to return.
+            let relativeTolerance = dimension > 768 ? Double(dimension + 2) * 0x1p-24 : 0.000002
+            let place = "\(label), D=\(dimension)"
             let batch = try await index.search(queries: queries, k: 5)
-            XCTAssertEqual(batch.count, queries.count, "D=\(dimension)")
+            XCTAssertEqual(batch.count, queries.count, place, file: file, line: line)
             for (query, batched) in zip(queries, batch) {
                 let expected = referenceNeighbors(query: query, handles: handles, vectors: vectors, k: 5)
                 let single = try await index.search(query: query, k: 5)
                 for results in [single, batched] {
-                    XCTAssertFalse(results.isExhaustive, "D=\(dimension)")
-                    XCTAssertEqual(results.map { $0.id }, expected.map { $0.0 }, "D=\(dimension)")
+                    XCTAssertFalse(results.isExhaustive, place, file: file, line: line)
+                    XCTAssertEqual(results.map { $0.id }, expected.map { $0.0 }, place, file: file, line: line)
                     for (result, neighbor) in zip(results, expected) {
                         XCTAssertEqual(Double(result.distance), neighbor.1,
-                                       accuracy: max(0.0001, neighbor.1 * 0.000002), "D=\(dimension)")
+                                       accuracy: max(0.0001, neighbor.1 * relativeTolerance), place, file: file, line: line)
                     }
                 }
             }

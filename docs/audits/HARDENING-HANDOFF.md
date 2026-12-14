@@ -18,6 +18,43 @@ slices 1–35) and `docs/audits/AUDIT-2.md` (findings VA2-001…013). Read them 
 
 ## Current addendum — 2026-09-14
 
+**Follow-up — 26 November 2026, consumer-port batch 2 (brief item 3.2):** the unary
+elementwise `input_b` missing-binding debt recorded throughout this historical handoff is
+closed. `OptionalBufferArgumentTests.testElementwiseWithoutASecondOperand` checks the
+guarded binding on every shipped library, and `ValidationRelaunchTests` repeats it under
+API validation from the ordinary suite. The same batch covers the other optional-buffer
+families and shader null tests, streaming query-count bindings and encoder ownership,
+checked fused allocations, and the shader-only pipeline-creation workaround. IVF
+structures now own allocations outside the pool and search results retain their leases
+(`FusedRouteCallerTests` pool-traffic regressions). Context encode closures are synchronous,
+with bounded 256-operation stress tests in `ContextSubmissionTests`. See
+[the validation contract](../stability/METAL-VALIDATION-CONTRACT.md) and
+[the submission contract](../stability/COMMAND-BUFFER-SUBMISSION-CONTRACT.md).
+The ten statistics aborts under both validation layers remain deferred; the earlier
+1,024/1,536-dimensional IVF discrepancy remains unexplained, despite passing current
+regressions. Earlier checkpoint text below is retained as historical evidence.
+
+**Independent review follow-up — 27 November 2026 UTC:** three GPT-6.2 Astra seats
+reviewed shaders/host kernels, host infrastructure, and test honesty for consumer-port
+batch 2. The confirmed Important findings were reproduced and fixed: postcommit
+cancellation/lease lifetime, exact IVF row sizes, partial streaming chunks, selection
+count conversion and batch scratch sizing, reduction index readback/singletons, explicit
+validation environments and nonempty runs, complete child-test execution, and
+receiver-specific command-buffer scanning. Additional inherited host failures were also
+closed: vector addition's padded-bucket readback, the VA3-021 `vectorMultiply` phantom,
+and negative indices in all three IVF accessors (`IntegrationBoundaryTests`). Generic
+`execute` now checks GPU completion errors; that exceptional branch is source-reviewed,
+without deliberate device-failure injection. Full gate results belong to the uncommitted
+batch execution report; scoped passes alone are not whole-suite qualification.
+
+Deferred review minors: the scalar-quantization zero-point comment is too broad; one
+fused allocation helper has a misplaced return-value comment; pipeline-factory comments
+overstate universal helper use and successful compilation; poison/canary comments
+promise more observability than final byte equality proves; custom pipeline compilation
+still drops its diagnostic label; and one elementwise test comment still says zero where
+the stand-in is poison. These do not alter the reviewed numerical results, but remain
+recorded defects rather than being silently treated as resolved.
+
 **Slice 9 completed: VA3-015 is FIXED.** Correlation finalization now avoids fast-math
 variance-product overflow/underflow and divides by the smaller finite norm first so tiny
 representable correlations survive. Histogram finite-value gates and LSE/softmax infinity
@@ -301,7 +338,10 @@ unchanged existing test; it remains separate investigation work. Six placeholder
 training and refreshed exact recall after later inserts on a controlled separated fixture,
 serialized nearest-centroid assignments/ties, common dimensions and both initializers'
 metric contract. Exact results are checked through 768 dimensions; 1024/1536 reject under
-the existing fused coarse-path cap. Euclidean remains the only supported metric. No
+the existing fused coarse-path cap. (Superseded 23 November 2026: that cap now belongs to the
+fused kernel route alone, IVF search is served up to 4,096 dimensions, and the common-dimension
+test checks exact results there. See the note under "Common dimensions" in AUDIT-3.)
+Euclidean remains the only supported metric. No
 production/API/shader changes. Four fault injections were detected and restored; review
 approved. All nine revived tests pass API-only validation 9/0 in debug/release; full gates
 1764/0/2 each (1762 passed), all exit 0, hashes matched. Only the two throughput placeholders
@@ -547,6 +587,7 @@ Slice 33 implements four more: recall through automatic training and later inser
 nearest-centroid assignments with exact ties, common dimensions, and the Euclidean-only
 metric contract through both initializers. Dimensions through 768 check exact results;
 1024/1536 check the retained fused coarse-path rejection, without adding dimension support.
+(Superseded 23 November 2026: the rejection is gone and those dimensions check exact results.)
 Only two placeholders remain: nprobe throughput scaling and throughput stability. They
 are unimplemented performance tests, not environment gates. Their old strict linear-scaling
 and low-variance assumptions need a controlled benchmark design.

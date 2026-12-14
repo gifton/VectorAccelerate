@@ -181,12 +181,12 @@ public final class LogSumExpKernel: @unchecked Sendable, Metal4Kernel, FusibleKe
         }
 
         let device = context.device.rawDevice
-        self.rowPipeline = try await device.makeComputePipelineState(function: rowFunc)
-        self.rowVectorizedPipeline = try await device.makeComputePipelineState(function: rowVecFunc)
-        self.reducePass1Pipeline = try await device.makeComputePipelineState(function: pass1Func)
-        self.reducePass2Pipeline = try await device.makeComputePipelineState(function: pass2Func)
-        self.softmaxPipeline = try await device.makeComputePipelineState(function: softmaxFunc)
-        self.softmaxEfficientPipeline = try await device.makeComputePipelineState(function: softmaxEffFunc)
+        self.rowPipeline = try await device.makeComputePipelineStateViaDescriptor(function: rowFunc)
+        self.rowVectorizedPipeline = try await device.makeComputePipelineStateViaDescriptor(function: rowVecFunc)
+        self.reducePass1Pipeline = try await device.makeComputePipelineStateViaDescriptor(function: pass1Func)
+        self.reducePass2Pipeline = try await device.makeComputePipelineStateViaDescriptor(function: pass2Func)
+        self.softmaxPipeline = try await device.makeComputePipelineStateViaDescriptor(function: softmaxFunc)
+        self.softmaxEfficientPipeline = try await device.makeComputePipelineStateViaDescriptor(function: softmaxEffFunc)
     }
 
     // MARK: - Warm Up

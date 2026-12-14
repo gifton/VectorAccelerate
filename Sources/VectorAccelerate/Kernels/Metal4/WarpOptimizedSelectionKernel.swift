@@ -300,13 +300,38 @@ public final class WarpOptimizedSelectionKernel: @unchecked Sendable, Metal4Kern
             )
         }
 
-        self.warpAscendingPipeline = try await device.makeComputePipelineState(function: warpAsc)
-        self.warpDescendingPipeline = try await device.makeComputePipelineState(function: warpDesc)
-        self.batchAscendingPipeline = try await device.makeComputePipelineState(function: batchAsc)
-        self.batchDescendingPipeline = try await device.makeComputePipelineState(function: batchDesc)
+        self.warpAscendingPipeline = try await device.makeComputePipelineStateViaDescriptor(function: warpAsc)
+        self.warpDescendingPipeline = try await device.makeComputePipelineStateViaDescriptor(function: warpDesc)
+        self.batchAscendingPipeline = try await device.makeComputePipelineStateViaDescriptor(function: batchAsc)
+        self.batchDescendingPipeline = try await device.makeComputePipelineStateViaDescriptor(function: batchDesc)
     }
 
     // MARK: - Warm Up
+
+    /// The caller's values buffer or full-size scratch. Internal so
+    /// OptionalBufferArgumentTests.testSelectionScratchIncludesEveryBatch can inspect the allocation.
+    func valuesBinding(_ outputValues: (any MTLBuffer)?, batchSize: Int = 1,
+                       queryCount: Int, k: Int, label: String) throws -> any MTLBuffer {
+        if let outputValues { return outputValues }
+        let bytes = try outputBytes(batchSize: batchSize, queryCount: queryCount, k: k)
+        return try context.device.rawDevice.makeBufferChecked(length: bytes, options: .storageModePrivate, label: label)
+    }
+
+    private func outputBytes(batchSize: Int = 1, queryCount: Int, k: Int) throws -> Int {
+        var bytes = MemoryLayout<Float>.size
+        for count in [batchSize, queryCount, k] {
+            let (product, overflow) = bytes.multipliedReportingOverflow(by: count)
+            guard !overflow else { throw VectorError.bufferAllocationFailed(size: Int.max) }
+            bytes = product
+        }
+        return bytes
+    }
+
+    private func validateCounts(batchSize: Int = 1, queryCount: Int, candidateCount: Int, k: Int) throws {
+        guard [batchSize, queryCount, candidateCount, k].allSatisfy({ (1...Int(UInt32.max)).contains($0) }) else {
+            throw VectorError.invalidInput("Selection counts must be positive and representable as UInt32")
+        }
+    }
 
     public func warmUp() async throws {
         // Pipelines created in init
@@ -323,12 +348,22 @@ public final class WarpOptimizedSelectionKernel: @unchecked Sendable, Metal4Kern
     ///   - encoder: The compute command encoder
     ///   - distances: Input distances buffer [queryCount × candidateCount]
     ///   - outputIndices: Output buffer for selected indices [queryCount × k]
-    ///   - outputValues: Output buffer for selected values [queryCount × k], or nil
+    ///   - outputValues: Output buffer for selected values [queryCount × k], or nil when the caller wants
+    ///     indices only. The shader declares this buffer, so with nil the entry allocates a scratch buffer
+    ///     of the full output size and binds that
+    ///     (`OptionalBufferArgumentTests.testSelectionWithoutValues`, run under `MTL_DEBUG_LAYER=1`).
+    ///     Unverified contract: the scratch buffer outlives the GPU work because the encoder's command
+    ///     buffer retains the resources it uses, which is what `makeCommandBuffer()` gives. A caller
+    ///     encoding into a command buffer made with `makeCommandBufferWithUnretainedReferences()` must
+    ///     pass a buffer here and keep it alive itself.
     ///   - queryCount: Number of queries
     ///   - candidateCount: Number of candidates per query
     ///   - k: Number of top elements to select (must be ≤ 32)
     ///   - mode: Selection mode (ascending or descending)
     /// - Returns: Encoding result
+    /// - Throws: `VectorError.invalidInput` when a count is outside `1...UInt32.max`, and
+    ///   `VectorError.bufferAllocationFailed` when a scratch buffer is needed and cannot be had. Both
+    ///   before the encoder is touched.
     @discardableResult
     public func encodeWarp(
         into encoder: any MTLComputeCommandEncoder,
@@ -339,7 +374,10 @@ public final class WarpOptimizedSelectionKernel: @unchecked Sendable, Metal4Kern
         candidateCount: Int,
         k: Int,
         mode: Metal4WarpSelectionMode = .ascending
-    ) -> Metal4EncodingResult {
+    ) throws -> Metal4EncodingResult {
+        // Everything that can fail happens before the encoder is touched.
+        try validateCounts(queryCount: queryCount, candidateCount: candidateCount, k: k)
+        let values = try valuesBinding(outputValues, queryCount: queryCount, k: k, label: "WarpSelection.values.scratch")
         let pipeline = mode == .ascending ? warpAscendingPipeline : warpDescendingPipeline
 
         encoder.setComputePipelineState(pipeline)
@@ -348,7 +386,7 @@ public final class WarpOptimizedSelectionKernel: @unchecked Sendable, Metal4Kern
         // Bind buffers
         encoder.setBuffer(distances, offset: 0, index: 0)
         encoder.setBuffer(outputIndices, offset: 0, index: 1)
-        encoder.setBuffer(outputValues, offset: 0, index: 2)
+        encoder.setBuffer(values, offset: 0, index: 2)
 
         // Bind parameters
         var paramQueryCount = UInt32(queryCount)
@@ -379,13 +417,17 @@ public final class WarpOptimizedSelectionKernel: @unchecked Sendable, Metal4Kern
     ///   - encoder: The compute command encoder
     ///   - distances: Input distances buffer [batchSize × queryCount × candidateCount]
     ///   - outputIndices: Output buffer for selected indices [batchSize × queryCount × k]
-    ///   - outputValues: Output buffer for selected values, or nil
+    ///   - outputValues: Output buffer for selected values [batchSize × queryCount × k], or nil when the
+    ///     caller wants indices only; a scratch buffer is then bound, as `encodeWarp` describes.
     ///   - batchSize: Number of batches
     ///   - queryCount: Number of queries per batch
     ///   - candidateCount: Number of candidates per query
     ///   - k: Number of top elements to select (must be ≤ 128)
     ///   - mode: Selection mode
     /// - Returns: Encoding result
+    /// - Throws: `VectorError.invalidInput` when a count is outside `1...UInt32.max`, and
+    ///   `VectorError.bufferAllocationFailed` when a scratch buffer is needed and cannot be had. Both
+    ///   before the encoder is touched.
     @discardableResult
     public func encodeBatch(
         into encoder: any MTLComputeCommandEncoder,
@@ -397,7 +439,11 @@ public final class WarpOptimizedSelectionKernel: @unchecked Sendable, Metal4Kern
         candidateCount: Int,
         k: Int,
         mode: Metal4WarpSelectionMode = .ascending
-    ) -> Metal4EncodingResult {
+    ) throws -> Metal4EncodingResult {
+        // Everything that can fail happens before the encoder is touched.
+        try validateCounts(batchSize: batchSize, queryCount: queryCount, candidateCount: candidateCount, k: k)
+        let values = try valuesBinding(
+            outputValues, batchSize: batchSize, queryCount: queryCount, k: k, label: "WarpBatchSelection.values.scratch")
         let pipeline = mode == .ascending ? batchAscendingPipeline : batchDescendingPipeline
 
         encoder.setComputePipelineState(pipeline)
@@ -406,7 +452,7 @@ public final class WarpOptimizedSelectionKernel: @unchecked Sendable, Metal4Kern
         // Bind buffers
         encoder.setBuffer(distances, offset: 0, index: 0)
         encoder.setBuffer(outputIndices, offset: 0, index: 1)
-        encoder.setBuffer(outputValues, offset: 0, index: 2)
+        encoder.setBuffer(values, offset: 0, index: 2)
 
         // Bind parameters
         var paramBatchSize = UInt32(batchSize)
@@ -437,12 +483,14 @@ public final class WarpOptimizedSelectionKernel: @unchecked Sendable, Metal4Kern
     ///   - encoder: The compute command encoder
     ///   - distances: Input distances buffer
     ///   - outputIndices: Output buffer for indices
-    ///   - outputValues: Output buffer for values, or nil
+    ///   - outputValues: Output buffer for values, or nil when the caller wants indices only; a scratch
+    ///     buffer is then bound, as `encodeWarp` describes.
     ///   - queryCount: Number of queries
     ///   - candidateCount: Number of candidates per query
     ///   - k: Number of top elements to select
     ///   - mode: Selection mode
     /// - Returns: Encoding result
+    /// - Throws: What `encodeWarp` and `encodeBatch` throw.
     @discardableResult
     public func encode(
         into encoder: any MTLComputeCommandEncoder,
@@ -453,9 +501,9 @@ public final class WarpOptimizedSelectionKernel: @unchecked Sendable, Metal4Kern
         candidateCount: Int,
         k: Int,
         mode: Metal4WarpSelectionMode = .ascending
-    ) -> Metal4EncodingResult {
+    ) throws -> Metal4EncodingResult {
         if k <= maxWarpK {
-            return encodeWarp(
+            return try encodeWarp(
                 into: encoder,
                 distances: distances,
                 outputIndices: outputIndices,
@@ -466,7 +514,7 @@ public final class WarpOptimizedSelectionKernel: @unchecked Sendable, Metal4Kern
                 mode: mode
             )
         } else {
-            return encodeBatch(
+            return try encodeBatch(
                 into: encoder,
                 distances: distances,
                 outputIndices: outputIndices,
@@ -507,22 +555,20 @@ public final class WarpOptimizedSelectionKernel: @unchecked Sendable, Metal4Kern
             throw VectorError.invalidInput("K must be ≤ \(maxBatchK)")
         }
 
+        try validateCounts(queryCount: queryCount, candidateCount: candidateCount, k: k)
         let device = context.device.rawDevice
         let actualK = min(k, candidateCount)
 
         // Allocate output buffers
-        let indicesSize = queryCount * actualK * MemoryLayout<UInt32>.size
-        guard let indicesBuffer = device.makeBuffer(length: indicesSize, options: .storageModeShared) else {
-            throw VectorError.bufferAllocationFailed(size: indicesSize)
-        }
-        indicesBuffer.label = "WarpSelection.indices"
+        let indicesSize = try outputBytes(queryCount: queryCount, k: actualK)
+        let indicesBuffer = try device.makeBufferChecked(length: indicesSize, options: .storageModeShared,
+                                                       label: "WarpSelection.indices")
 
         let valuesBuffer: (any MTLBuffer)?
         if config.includeValues {
-            let valuesSize = queryCount * actualK * MemoryLayout<Float>.size
-            let vBuffer = device.makeBuffer(length: valuesSize, options: .storageModeShared)
-            vBuffer?.label = "WarpSelection.values"
-            valuesBuffer = vBuffer
+            let valuesSize = indicesSize
+            valuesBuffer = try device.makeBufferChecked(
+                length: valuesSize, options: .storageModeShared, label: "WarpSelection.values")
         } else {
             valuesBuffer = nil
         }
@@ -531,7 +577,7 @@ public final class WarpOptimizedSelectionKernel: @unchecked Sendable, Metal4Kern
         let localValuesBuffer = valuesBuffer
 
         try await context.executeAndWait { [self] _, encoder in
-            self.encode(
+            try self.encode(
                 into: encoder,
                 distances: distances,
                 outputIndices: indicesBuffer,
@@ -577,23 +623,19 @@ public final class WarpOptimizedSelectionKernel: @unchecked Sendable, Metal4Kern
             throw VectorError.invalidInput("K must be between 1 and \(maxBatchK)")
         }
 
+        try validateCounts(batchSize: batchSize, queryCount: queryCount, candidateCount: candidateCount, k: k)
         let device = context.device.rawDevice
         let actualK = min(k, candidateCount)
-        let totalElements = batchSize * queryCount * actualK
-
         // Allocate output buffers
-        let indicesSize = totalElements * MemoryLayout<UInt32>.size
-        guard let indicesBuffer = device.makeBuffer(length: indicesSize, options: .storageModeShared) else {
-            throw VectorError.bufferAllocationFailed(size: indicesSize)
-        }
-        indicesBuffer.label = "WarpBatchSelection.indices"
+        let indicesSize = try outputBytes(batchSize: batchSize, queryCount: queryCount, k: actualK)
+        let indicesBuffer = try device.makeBufferChecked(length: indicesSize, options: .storageModeShared,
+                                                       label: "WarpBatchSelection.indices")
 
         let valuesBuffer: (any MTLBuffer)?
         if config.includeValues {
-            let valuesSize = totalElements * MemoryLayout<Float>.size
-            let vBuffer = device.makeBuffer(length: valuesSize, options: .storageModeShared)
-            vBuffer?.label = "WarpBatchSelection.values"
-            valuesBuffer = vBuffer
+            let valuesSize = indicesSize
+            valuesBuffer = try device.makeBufferChecked(
+                length: valuesSize, options: .storageModeShared, label: "WarpBatchSelection.values")
         } else {
             valuesBuffer = nil
         }
@@ -602,7 +644,7 @@ public final class WarpOptimizedSelectionKernel: @unchecked Sendable, Metal4Kern
         let localValuesBuffer = valuesBuffer
 
         try await context.executeAndWait { [self] _, encoder in
-            self.encodeBatch(
+            try self.encodeBatch(
                 into: encoder,
                 distances: distances,
                 outputIndices: indicesBuffer,

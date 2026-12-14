@@ -69,7 +69,7 @@ final class TopKMergeKernel: @unchecked Sendable, Metal4Kernel {
         }
 
         let device = context.device.rawDevice
-        self.pipeline = try await device.makeComputePipelineState(function: fn)
+        self.pipeline = try await device.makeComputePipelineStateViaDescriptor(function: fn)
     }
 
     func warmUp() async throws {

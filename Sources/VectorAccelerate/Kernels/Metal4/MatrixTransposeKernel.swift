@@ -139,7 +139,7 @@ public final class MatrixTransposeKernel: @unchecked Sendable, Metal4Kernel {
         }
 
         let device = context.device.rawDevice
-        self.transposePipeline = try await device.makeComputePipelineState(function: transposeFunc)
+        self.transposePipeline = try await device.makeComputePipelineStateViaDescriptor(function: transposeFunc)
 
         // NOTE (VA3-021): the optional `tiledTransposeInPlace` load was deleted — the
         // kernel never existed, so the pipeline was permanently nil and `inPlace`

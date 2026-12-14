@@ -147,8 +147,9 @@
 // - ``TopKSelectionKernel``: Batch top-k selection from distance matrices.
 //   Use after distance computation for two-pass search.
 //
-// - ``FusedL2TopKKernel``: Single-pass L2 distance + top-k selection.
-//   Avoids materializing the full Q×N distance matrix for memory efficiency.
+// - ``FusedL2TopKKernel``: L2 distance + top-k selection in one call. Up to 768 dimensions with
+//   k ≤ 8 it is a single pass with no Q×N distance matrix. Every other shape, up to 4,096 dimensions
+//   and k = 128, takes an exact two-pass route that builds the matrix, in chunks when it is large.
 //
 // - ``StreamingTopKKernel``: Streaming top-k for datasets larger than GPU
 //   memory. Maintains running top-k across batches.

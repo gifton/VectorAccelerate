@@ -198,13 +198,13 @@ public final class IVFGPUCandidateBuilderKernel: @unchecked Sendable, Metal4Kern
         }
 
         let device = context.device.rawDevice
-        self.countPipeline = try await device.makeComputePipelineState(function: countFunc)
-        self.buildPipeline = try await device.makeComputePipelineState(function: buildFunc)
-        self.prefixSumSequentialPipeline = try await device.makeComputePipelineState(function: prefixSumFunc)
+        self.countPipeline = try await device.makeComputePipelineStateViaDescriptor(function: countFunc)
+        self.buildPipeline = try await device.makeComputePipelineStateViaDescriptor(function: buildFunc)
+        self.prefixSumSequentialPipeline = try await device.makeComputePipelineStateViaDescriptor(function: prefixSumFunc)
 
         // Fused kernel is optional (may not exist in all metallib versions)
         if let fusedFunc = library.makeFunction(name: "ivf_build_candidates_fused") {
-            self.fusedPipeline = try? await device.makeComputePipelineState(function: fusedFunc)
+            self.fusedPipeline = try? await device.makeComputePipelineStateViaDescriptor(function: fusedFunc)
         } else {
             self.fusedPipeline = nil
         }

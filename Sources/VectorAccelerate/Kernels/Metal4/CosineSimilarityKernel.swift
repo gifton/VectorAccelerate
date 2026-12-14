@@ -30,7 +30,7 @@ public final class CosineSimilarityKernel: @unchecked Sendable, Metal4Kernel {
         guard let function = library.makeFunction(name: "cosine_similarity") else {
             throw VectorError.shaderNotFound(name: "VectorAccelerate: 'cosine_similarity' kernel not found.")
         }
-        self.pipelineState = try await device.makeComputePipelineState(function: function)
+        self.pipelineState = try await device.makeComputePipelineStateViaDescriptor(function: function)
     }
 
     /// Encode cosine similarity computation into an existing encoder.

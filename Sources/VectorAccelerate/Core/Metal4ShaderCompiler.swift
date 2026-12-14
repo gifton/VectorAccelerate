@@ -348,7 +348,7 @@ public actor Metal4ShaderCompiler {
         totalCompilations += 1
 
         do {
-            let pipeline = try await device.makeComputePipelineState(function: function)
+            let pipeline = try await device.makeComputePipelineStateViaDescriptor(function: function)
 
             let elapsed = CFAbsoluteTimeGetCurrent() - startTime
             totalCompilationTime += elapsed
@@ -367,7 +367,7 @@ public actor Metal4ShaderCompiler {
         function: any MTLFunction,
         label: String? = nil
     ) async throws -> any MTLComputePipelineState {
-        try await device.makeComputePipelineState(function: function)
+        try await device.makeComputePipelineStateViaDescriptor(function: function)
     }
 
     /// Get pipeline state by function name (simple API)
@@ -379,7 +379,7 @@ public actor Metal4ShaderCompiler {
         }
 
         let function = try await makeFunction(name: functionName)
-        let pipeline = try await device.makeComputePipelineState(function: function)
+        let pipeline = try await device.makeComputePipelineStateViaDescriptor(function: function)
 
         pipelineCache[key] = pipeline
         return pipeline

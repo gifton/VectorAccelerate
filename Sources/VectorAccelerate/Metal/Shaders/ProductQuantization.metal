@@ -199,9 +199,7 @@ kernel void pq_train_update_finalize(
     // Note: Empty clusters (count == 0) retain their old position. Robust implementations might re-seed them.
 
     // Store the movement for convergence checking on the host.
-    if (convergence_out != nullptr) {
-        convergence_out[count_idx] = movement_sq;
-    }
+    convergence_out[count_idx] = movement_sq;
 }
 
 // MARK: - Phase 3: Distance Computation (ADC)

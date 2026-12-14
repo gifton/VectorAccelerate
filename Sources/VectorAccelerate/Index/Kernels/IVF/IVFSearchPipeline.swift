@@ -102,6 +102,9 @@ public final class IVFSearchPipeline: @unchecked Sendable {
 
     /// Prepare GPU buffers for index structure.
     ///
+    /// The structure owns device allocations outside the reusable pool, as checked by
+    /// `FusedRouteCallerTests.testPreparedIndexStructureSurvivesPoolTraffic`.
+    ///
     /// - Parameters:
     ///   - centroids: Centroid vectors [numCentroids × dimension]
     ///   - lists: Inverted lists - array of vector arrays per centroid
@@ -118,19 +121,36 @@ public final class IVFSearchPipeline: @unchecked Sendable {
             )
         }
 
+        // Validate the logical shape before allocating exact-size GPU storage.
+        // FusedRouteCallerTests.testPreparedIndexRejectsMalformedRows exercises each row family.
+        guard (1...4096).contains(dimension), !centroids.isEmpty,
+              centroids.count <= Int(UInt32.max),
+              centroids.allSatisfy({ $0.count == dimension }),
+              lists.allSatisfy({ $0.allSatisfy { $0.count == dimension } }) else {
+            throw IndexError.invalidInput(message: "IVF rows must match a dimension in 1...4096, with at least one centroid")
+        }
+        var totalVectors = 0
+        for list in lists {
+            guard list.count <= Int(UInt32.max) - totalVectors else {
+                throw IndexError.invalidInput(message: "IVF vector count exceeds UInt32 capacity")
+            }
+            totalVectors += list.count
+        }
+        // UInt32-bounded counts times dimension <=4096 and stride 4 fit in Int on supported 64-bit platforms.
+
         // Flatten centroids
         let flatCentroids = centroids.flatMap { $0 }
-        let centroidToken = try await context.getBuffer(for: flatCentroids)
-        let centroidBuffer = centroidToken.buffer
-        centroidBuffer.label = "IVFSearchPipeline.centroids"
+        let device = context.device.rawDevice
+        let centroidBuffer = try device.makeBufferChecked(
+            bytes: flatCentroids, length: flatCentroids.count * MemoryLayout<Float>.stride,
+            options: .storageModeShared, label: "IVFSearchPipeline.centroids")
 
         // Build CSR structure for lists
         var listOffsets: [UInt32] = [0]
-        var totalVectors = 0
-
+        var cumulativeVectors: UInt32 = 0
         for list in lists {
-            totalVectors += list.count
-            listOffsets.append(UInt32(totalVectors))
+            cumulativeVectors += UInt32(list.count)
+            listOffsets.append(cumulativeVectors)
         }
 
         // Flatten all list vectors
@@ -152,27 +172,29 @@ public final class IVFSearchPipeline: @unchecked Sendable {
         }
 
         // Create GPU buffers
-        let vectorToken: BufferToken
+        let vectors: any MTLBuffer
         if flatVectors.isEmpty {
-            vectorToken = try await context.getBuffer(size: 4)
+            vectors = try device.makeBufferChecked(length: 4, options: .storageModeShared,
+                                                   label: "IVFSearchPipeline.listVectors")
         } else {
-            vectorToken = try await context.getBuffer(for: flatVectors)
+            vectors = try device.makeBufferChecked(
+                bytes: flatVectors, length: flatVectors.count * MemoryLayout<Float>.stride,
+                options: .storageModeShared, label: "IVFSearchPipeline.listVectors")
         }
-        let vectors = vectorToken.buffer
-        vectors.label = "IVFSearchPipeline.listVectors"
 
-        let indexToken: BufferToken
+        let indices: any MTLBuffer
         if vectorIndices.isEmpty {
-            indexToken = try await context.getBuffer(size: 4)
+            indices = try device.makeBufferChecked(length: 4, options: .storageModeShared,
+                                                   label: "IVFSearchPipeline.vectorIndices")
         } else {
-            indexToken = try await context.getBuffer(for: vectorIndices)
+            indices = try device.makeBufferChecked(
+                bytes: vectorIndices, length: vectorIndices.count * MemoryLayout<UInt32>.stride,
+                options: .storageModeShared, label: "IVFSearchPipeline.vectorIndices")
         }
-        let indices = indexToken.buffer
-        indices.label = "IVFSearchPipeline.vectorIndices"
 
-        let offsetToken = try await context.getBuffer(for: listOffsets)
-        let offsetBuffer = offsetToken.buffer
-        offsetBuffer.label = "IVFSearchPipeline.listOffsets"
+        let offsetBuffer = try device.makeBufferChecked(
+            bytes: listOffsets, length: listOffsets.count * MemoryLayout<UInt32>.stride,
+            options: .storageModeShared, label: "IVFSearchPipeline.listOffsets")
 
         return IVFGPUIndexStructure(
             centroids: centroidBuffer,
@@ -373,14 +395,18 @@ public final class IVFSearchPipeline: @unchecked Sendable {
             maxCandidatesPerQuery: structure.totalVectors
         )
 
-        // === DISPATCH: Choose fused or non-fused path based on nprobe ===
-        // The fused L2 TopK shader only supports K <= 8. For nprobe > 8, we need
-        // to use the two-pass fallback which requires a separate command buffer.
+        // === DISPATCH: one encoder for both phases when the fused route can serve coarse quantization ===
+        // Whether it can is answered by FusedL2TopKKernel.fusedRouteCanServe, which depends on the
+        // dimension as well as on nprobe. This used to be decided here from a private copy of the
+        // constant 8, on nprobe alone. Otherwise coarse quantization runs through execute(), which
+        // picks an exact two-pass route and needs its own command buffer. The result reports which
+        // (FusedRouteCallerTests.testIVFCoarsePathFollowsTheCapabilityQuery).
         let fusedSearchStart = CACurrentMediaTime()
-        let fusedMaxK = 8  // Matches FusedL2TopKKernel.fusedMaxK
+        let coarseRoute: FusedL2TopKRoute
 
-        if nprobe <= fusedMaxK {
-            // FUSED PATH: Single command buffer for both phases (nprobe <= 8)
+        if FusedL2TopKKernel.fusedRouteCanServe(dimension: dimension, k: nprobe) {
+            coarseRoute = .fused
+            // FUSED PATH: Single command buffer for both phases
             try await context.executeAndWait { [self] _, encoder in
                 // Phase 1: Coarse Quantization (find nprobe nearest centroids)
                 try self.coarseQuantizer.encode(
@@ -410,8 +436,8 @@ public final class IVFSearchPipeline: @unchecked Sendable {
                 )
             }
         } else {
-            // NON-FUSED PATH: Separate command buffers for nprobe > 8
-            // Phase 1: Coarse Quantization using execute() which handles K > 8
+            // NON-FUSED PATH: Separate command buffers
+            // Phase 1: Coarse Quantization using execute(), which routes any supported shape
             let coarseResult = try await coarseQuantizer.findNearestCentroids(
                 queries: queryBuffer,
                 centroids: structure.centroids,
@@ -420,6 +446,7 @@ public final class IVFSearchPipeline: @unchecked Sendable {
                 dimension: dimension,
                 nprobe: nprobe
             )
+            coarseRoute = coarseResult.route
 
             // Copy results to our pre-allocated buffers
             memcpy(coarseListIndices.contents(), coarseResult.listIndices.contents(), coarseIndicesSize)
@@ -563,7 +590,10 @@ public final class IVFSearchPipeline: @unchecked Sendable {
             numQueries: numQueries,
             k: k,
             executionTime: totalTime,
-            phaseTimings: phaseTimings
+            phaseTimings: phaseTimings,
+            coarseQuantizationRoute: coarseRoute,
+            indicesLease: outputIndicesToken,
+            distancesLease: outputDistancesToken
         )
     }
 

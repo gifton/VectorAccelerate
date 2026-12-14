@@ -1611,6 +1611,13 @@ are the throughput-scaling and throughput-stability performance tests.
   at 64/128/256/384/512/768 dimensions. At 1024/1536, both search APIs must reject through
   the existing fused coarse-quantizer's 768-D cap with a recoverable invalidInput error.
   This does not add larger-dimension support or establish a global index cap for every path.
+  - *Superseded 23 November 2026 (consumer port, work order item 3.1).* The 768-dimension
+    limit moved to the fused kernel route, and coarse quantization above it is served by a
+    two-pass route. `testCommonEmbeddingDimensions` no longer asserts the rejection: it holds
+    1024, 1536, 2048, 2049 and 4096 dimensions to the same exact results. The rejection that
+    remains is at 4,097 dimensions
+    (`FusedRouteCallerTests.testIndexesRefuseDimensionsAboveTheKernelLimit`). The work order
+    listed two tests asserting the old throw and missed this one; the full suite found it.
 - **Metric support:** both index initializers run Euclidean search with independently
   checked squared-L2 results and reject cosine/dot/Manhattan/Chebyshev as invalid metric
   configurations. No additional metric implementation is claimed.

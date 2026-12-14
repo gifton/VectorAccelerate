@@ -72,7 +72,7 @@ public final class KMeansPlusPlusKernel: @unchecked Sendable, Metal4Kernel {
             throw VectorError.shaderNotFound(name: "compute_min_distances")
         }
 
-        self.computeMinDistancesPipeline = try await context.device.rawDevice.makeComputePipelineState(function: function)
+        self.computeMinDistancesPipeline = try await context.device.rawDevice.makeComputePipelineStateViaDescriptor(function: function)
     }
 
     // MARK: - Warm Up

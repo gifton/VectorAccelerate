@@ -343,19 +343,27 @@ public actor MetalDevice {
     // MARK: - Pipeline State Creation
     
     /// Create a compute pipeline state
+    ///
+    /// Built through the descriptor entry (`MTLDevice.makeComputePipelineStateViaDescriptor`), like every
+    /// pipeline in this library: Metal's function-only entry crashes under `MTL_SHADER_VALIDATION=1` alone.
+    ///
+    /// - Throws: `VectorError.pipelineCreationFailed` with Metal's description of the failure.
     @preconcurrency
     public func makeComputePipelineState(function: any MTLFunction) async throws -> any MTLComputePipelineState {
+        try await makeComputePipelineStateViaDescriptor(function: function)
+    }
+
+    /// The same under the name the raw device's helper has, so that no call in `Sources/` is spelled
+    /// `makeComputePipelineState(function:` (`PipelineCreationScanTests`, which cannot tell this wrapper's
+    /// callers from callers of Metal's own entry).
+    ///
+    /// - Throws: `VectorError.pipelineCreationFailed` with Metal's description of the failure.
+    func makeComputePipelineStateViaDescriptor(
+        function: any MTLFunction,
+        label: String? = nil
+    ) async throws -> any MTLComputePipelineState {
         do {
-            return try await withCheckedThrowingContinuation { continuation in
-                device.makeComputePipelineState(function: function) { state, error in
-                    if let state = state {
-                        continuation.resume(returning: state)
-                    } else {
-                        let error = error ?? VectorError.pipelineCreationFailed("Unknown error")
-                        continuation.resume(throwing: error)
-                    }
-                }
-            }
+            return try await device.makeComputePipelineStateViaDescriptor(function: function, label: label)
         } catch {
             throw VectorError.pipelineCreationFailed(error.localizedDescription)
         }
@@ -440,8 +448,8 @@ public actor MetalDevice {
     /// Get VectorCore-compatible device information
     /// - Returns: Tuple with key capabilities that map to VectorCore's abstraction
     ///
-    /// Note: this tuple is VectorAccelerate's own description of the Metal device. It deliberately does
-    /// not use VectorCore's `DeviceCapabilities`, which the unreleased VectorCore 0.4.0 removes.
+    /// Note: VectorCore 0.4.0 has no device-capability type (its `DeviceCapabilities` was removed,
+    /// upgrade row CB-02); this tuple is VectorAccelerate's own description of the Metal device.
     public func getVectorCoreCompatibleInfo() -> (
         maxParallelism: Int,
         availableMemory: Int?,
@@ -460,8 +468,8 @@ public actor MetalDevice {
     ///
     /// A runtime check: `MTLCreateSystemDefaultDevice()` returns a device. VectorCore 0.3.3's
     /// `ComputeDevice.gpu().isAvailable` was a compile-time constant (`true` wherever Metal could be
-    /// imported outside the simulator) and the unreleased VectorCore 0.4.0 removes it, so this is the
-    /// single availability check behind every VectorAccelerate guard (`GPUAvailabilityGuardTests`).
+    /// imported outside the simulator) and VectorCore 0.4.0 removes it (downstream upgrade row
+    /// CB-02), so this is the single availability check behind every VectorAccelerate guard (`GPUAvailabilityGuardTests`).
     /// - Returns: true if a Metal device can be created on this system
     public static nonisolated func isGPUAvailable() -> Bool {
         isAvailable

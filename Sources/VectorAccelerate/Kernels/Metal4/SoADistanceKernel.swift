@@ -49,8 +49,8 @@ public final class SoADistanceKernel: @unchecked Sendable, Metal4Kernel {
             throw VectorError.shaderNotFound(name: "VectorAccelerate: soa_l2_distance/soa_cosine_distance not found")
         }
         let dev = context.device.rawDevice
-        self.l2Pipeline = try await dev.makeComputePipelineState(function: l2)
-        self.cosinePipeline = try await dev.makeComputePipelineState(function: cos)
+        self.l2Pipeline = try await dev.makeComputePipelineStateViaDescriptor(function: l2)
+        self.cosinePipeline = try await dev.makeComputePipelineStateViaDescriptor(function: cos)
     }
 
     public func warmUp() async throws {}

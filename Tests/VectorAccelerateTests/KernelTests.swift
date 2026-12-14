@@ -945,20 +945,32 @@ final class FusedL2TopKKernelTests: XCTestCase {
             k: 8
         ))
 
+        // The largest shape the kernel serves: the two-pass routes' dimension limit and the k limit.
         XCTAssertNoThrow(try FusedL2TopKParameters(
             numQueries: 10,
             numDataset: 10_000,
-            dimension: FusedL2TopKParameters.maxDimension,
+            dimension: FusedL2TopKParameters.maxSupportedDimension,
             k: FusedL2TopKParameters.maxK
+        ))
+
+        // One past the fused route's dimension limit is a valid shape: a two-pass route serves it.
+        XCTAssertNoThrow(try FusedL2TopKParameters(
+            numQueries: 1,
+            numDataset: 100,
+            dimension: FusedL2TopKParameters.fusedRouteMaxDimension + 1,
+            k: 8
         ))
     }
 
-    func testParametersValidationDimensionTooLarge() {
-        // Dimension exceeding max should throw
+    /// Rewritten on purpose (consumer port, work order item 3.1). This test used to be
+    /// `testParametersValidationDimensionTooLarge` and asserted that 769 dimensions throws. The 768 limit
+    /// belongs to the fused route, not to the kernel; what the parameter type rejects is a dimension above
+    /// the two-pass routes' limit.
+    func testParametersValidationDimensionAboveTwoPassLimitThrows() {
         XCTAssertThrowsError(try FusedL2TopKParameters(
             numQueries: 1,
             numDataset: 100,
-            dimension: FusedL2TopKParameters.maxDimension + 1,
+            dimension: FusedL2TopKParameters.maxSupportedDimension + 1,
             k: 8
         )) { error in
             guard case IndexError.invalidInput(let message) = error else {
@@ -966,7 +978,7 @@ final class FusedL2TopKKernelTests: XCTestCase {
                 return
             }
             XCTAssertTrue(message.contains("dimension"), "Error message should mention dimension")
-            XCTAssertTrue(message.contains("\(FusedL2TopKParameters.maxDimension)"), "Error message should include max value")
+            XCTAssertTrue(message.contains("\(FusedL2TopKParameters.maxSupportedDimension)"), "Error message should include max value")
         }
     }
 
@@ -1184,7 +1196,6 @@ final class FusedL2TopKKernelTests: XCTestCase {
         // Full distance matrix bytes = Q * N * sizeof(Float) = 2 * 100 * 4 = 800.
         let config = Metal4FusedL2Config(
             includeDistances: true,
-            threadgroupSize: 256,
             maxDistanceMatrixBytes: 256,
             enableChunkedFallback: true
         )
@@ -1277,7 +1288,6 @@ final class FusedL2TopKKernelTests: XCTestCase {
         // Test with GPU merge enabled (default)
         let gpuMergeConfig = Metal4FusedL2Config(
             includeDistances: true,
-            threadgroupSize: 256,
             maxDistanceMatrixBytes: 512,
             enableChunkedFallback: true,
             preferGPUMergeInChunkedFallback: true
@@ -1294,7 +1304,6 @@ final class FusedL2TopKKernelTests: XCTestCase {
         // Test with CPU merge (GPU merge disabled)
         let cpuMergeConfig = Metal4FusedL2Config(
             includeDistances: true,
-            threadgroupSize: 256,
             maxDistanceMatrixBytes: 512,
             enableChunkedFallback: true,
             preferGPUMergeInChunkedFallback: false
@@ -1383,7 +1392,6 @@ final class FusedL2TopKKernelTests: XCTestCase {
         // Force chunked fallback
         let config = Metal4FusedL2Config(
             includeDistances: true,
-            threadgroupSize: 256,
             maxDistanceMatrixBytes: 1024,  // Force chunking
             enableChunkedFallback: true,
             preferGPUMergeInChunkedFallback: true
@@ -1456,15 +1464,43 @@ final class StreamingTopKKernelTests: XCTestCase {
         XCTAssertEqual(config.numberOfChunks, 10)
     }
 
-    func testKClamping() {
-        let config = Metal4StreamingConfig(
+    /// Rewritten on purpose (consumer port, work order item 3.1). This test used to be `testKClamping` and
+    /// asserted that a `k` of 500 silently became 128. The configuration now keeps the request, and the
+    /// existing guard in `initializeStreaming` throws for it instead of serving a smaller top-k.
+    func testConfigPreservesRequestedKAndInitializeThrowsAboveCap() async throws {
+        let overCap = Metal4StreamingConfig(
             queryCount: 10,
             k: 500,  // Exceeds maxK
             chunkSize: 1000,
             totalVectorCount: 10_000
         )
+        XCTAssertEqual(overCap.k, 500)
 
-        XCTAssertEqual(config.k, Metal4StreamingConfig.maxK)
+        // 129 is the first k above the cap; 500 is the value the old test clamped.
+        for k in [Metal4StreamingConfig.maxK + 1, 500] {
+            let config = Metal4StreamingConfig(queryCount: 10, k: k, chunkSize: 1000, totalVectorCount: 10_000)
+            XCTAssertEqual(config.k, k)
+            do {
+                _ = try await kernel.initializeStreaming(config: config)
+                XCTFail("k \(k) is above the cap of \(Metal4StreamingConfig.maxK) and must throw")
+            } catch let error as VectorError {
+                XCTAssertEqual(error.kind, .invalidData, "k \(k): \(error)")
+            }
+        }
+
+        // The cap itself is kept too. That a valid k initialises is covered by `testStreamingStateInit`
+        // and `testFullStreamingPipeline`, at a small k; it is not repeated here at 128 because
+        // `initializeStreaming` dispatches `streaming_topk_init`, which leaves a declared buffer unbound
+        // and so aborts under Metal API validation (found during the consumer port, reported separately).
+        // The refusals above happen before anything is dispatched, so this test runs under validation.
+        // Not covered until that is fixed: a guard that wrongly refused 128 itself.
+        let atCap = Metal4StreamingConfig(
+            queryCount: 10,
+            k: Metal4StreamingConfig.maxK,
+            chunkSize: 1000,
+            totalVectorCount: 10_000
+        )
+        XCTAssertEqual(atCap.k, 128)
     }
 
     // MARK: - State Tests

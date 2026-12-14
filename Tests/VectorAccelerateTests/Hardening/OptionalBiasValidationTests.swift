@@ -102,7 +102,7 @@ final class OptionalBiasValidationTests: XCTestCase {
         let device = context.device.rawDevice
         let library = try await context.shaderCompiler.getDefaultLibrary()
         let function = try XCTUnwrap(library.makeFunction(name: "neural_encode_kernel"))
-        let pipeline = try await device.makeComputePipelineState(function: function)
+        let pipeline = try await device.makeComputePipelineStateViaDescriptor(function: function)
         let input = try buffer([-3, 4, -5], device: device)
         let weights = try buffer([1, 0, 0, 0, 1, 0, 0, 0, 1], device: device)
         let bias = try buffer([5, -6, 1], device: device)

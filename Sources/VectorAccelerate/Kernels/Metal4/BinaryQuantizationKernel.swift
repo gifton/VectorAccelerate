@@ -248,8 +248,8 @@ public final class BinaryQuantizationKernel: @unchecked Sendable, Metal4Kernel {
         }
 
         let device = context.device.rawDevice
-        self.quantizePipeline = try await device.makeComputePipelineState(function: quantizeFunc)
-        self.hammingPipeline = try await device.makeComputePipelineState(function: hammingFunc)
+        self.quantizePipeline = try await device.makeComputePipelineStateViaDescriptor(function: quantizeFunc)
+        self.hammingPipeline = try await device.makeComputePipelineStateViaDescriptor(function: hammingFunc)
     }
 
     // MARK: - Warm Up
