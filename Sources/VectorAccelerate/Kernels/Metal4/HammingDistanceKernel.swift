@@ -203,6 +203,39 @@ public final class HammingDistanceKernel: @unchecked Sendable, Metal4Kernel, Fus
         // Pipelines created in init
     }
 
+    enum Input {
+        case packed(words: Int, bits: Int, normalized: Bool)
+        case float(dimension: Int, threshold: Float)
+    }
+
+    static func bindParameters(
+        queryCount: Int,
+        datasetCount: Int,
+        input: Input,
+        setBytes: (UnsafeRawPointer, Int, Int) -> Void
+    ) {
+        var q = UInt32(queryCount)
+        var n = UInt32(datasetCount)
+        setBytes(&q, MemoryLayout<UInt32>.size, 3)
+        setBytes(&n, MemoryLayout<UInt32>.size, 4)
+
+        // Slot 5 counts words or coordinates. Only normalized packed inputs use a bit count.
+        switch input {
+        case let .packed(words, bits, normalized):
+            var dWords = UInt32(words)
+            setBytes(&dWords, MemoryLayout<UInt32>.size, 5)
+            if normalized {
+                var dBits = UInt32(bits)
+                setBytes(&dBits, MemoryLayout<UInt32>.size, 6)
+            }
+        case let .float(dimension, threshold):
+            var coordinateCount = UInt32(dimension)
+            var cutoff = threshold
+            setBytes(&coordinateCount, MemoryLayout<UInt32>.size, 5)
+            setBytes(&cutoff, MemoryLayout<Float>.size, 6)
+        }
+    }
+
     // MARK: - Encode API (Bit-Packed)
 
     /// Encode bit-packed Hamming distance computation into an existing encoder.
@@ -226,19 +259,11 @@ public final class HammingDistanceKernel: @unchecked Sendable, Metal4Kernel, Fus
         encoder.setBuffer(dataset, offset: 0, index: 1)
         encoder.setBuffer(output, offset: 0, index: 2)
 
-        // Pass parameters individually to match Metal kernel signature
-        var q = UInt32(queryCount)
-        var n = UInt32(datasetCount)
-        var dWords = UInt32(wordsPerVector)
-        encoder.setBytes(&q, length: MemoryLayout<UInt32>.size, index: 3)
-        encoder.setBytes(&n, length: MemoryLayout<UInt32>.size, index: 4)
-        encoder.setBytes(&dWords, length: MemoryLayout<UInt32>.size, index: 5)
-
-        // Normalized kernel also needs D_bits at index 6
-        if normalized {
-            var dBits = UInt32(bitsPerVector)
-            encoder.setBytes(&dBits, length: MemoryLayout<UInt32>.size, index: 6)
-        }
+        Self.bindParameters(
+            queryCount: queryCount, datasetCount: datasetCount,
+            input: .packed(words: wordsPerVector, bits: bitsPerVector, normalized: normalized),
+            setBytes: encoder.setBytes
+        )
 
         let threadgroupSize = MTLSize(width: 16, height: 16, depth: 1)
         let threadgroups = MTLSize(
@@ -277,19 +302,11 @@ public final class HammingDistanceKernel: @unchecked Sendable, Metal4Kernel, Fus
         encoder.setBuffer(dataset, offset: 0, index: 1)
         encoder.setBuffer(output, offset: 0, index: 2)
 
-        struct FloatParams {
-            var Q: UInt32
-            var N: UInt32
-            var D: UInt32
-            var threshold: Float
-        }
-        var params = FloatParams(
-            Q: UInt32(queryCount),
-            N: UInt32(datasetCount),
-            D: UInt32(dimension),
-            threshold: threshold
+        Self.bindParameters(
+            queryCount: queryCount, datasetCount: datasetCount,
+            input: .float(dimension: dimension, threshold: threshold),
+            setBytes: encoder.setBytes
         )
-        encoder.setBytes(&params, length: MemoryLayout<FloatParams>.stride, index: 3)
 
         let threadgroupSize = MTLSize(width: 16, height: 16, depth: 1)
         let threadgroups = MTLSize(

@@ -606,6 +606,15 @@ public final class StatisticsKernel: @unchecked Sendable, Metal4Kernel {
         )
     }
 
+    static func higherMomentsConfiguration(count: Int, maxThreads: Int) -> Metal4ThreadConfiguration {
+        // Each group scans the entire input by local lane. The fixed-stride tree guards
+        // its ragged tail, so preserve the linear width but launch just one writer group.
+        Metal4ThreadConfiguration(
+            threadgroups: MTLSize(width: 1, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: min(count, maxThreads, 256), height: 1, depth: 1)
+        )
+    }
+
     private func computeHigherMomentsInternal(
         data: [Float],
         mean: Float,
@@ -675,7 +684,9 @@ public final class StatisticsKernel: @unchecked Sendable, Metal4Kernel {
             var localParams = params
             encoder.setBytes(&localParams, length: MemoryLayout<MomentParams>.size, index: 2)
 
-            let config = Metal4ThreadConfiguration.linear(count: n, pipeline: momentsPipeline)
+            let config = Self.higherMomentsConfiguration(
+                count: n, maxThreads: momentsPipeline.maxTotalThreadsPerThreadgroup
+            )
             encoder.dispatchThreadgroups(config.threadgroups, threadsPerThreadgroup: config.threadsPerThreadgroup)
         }
         let executionTime = CACurrentMediaTime() - startTime
