@@ -258,7 +258,7 @@ way the Core change predicts, plus the packaging test:
 | `NormalizationParityTests.testAllSubnormalClassIsNormalizedByVectorCore040ButPassedThroughHere` | Core returns the input (norm 2.26e-39) | BH-33 is a real change |
 | `NormalizationParityTests.testUpstreamNormalizationReportsD1D2D3ResolvedInVectorCore040` | D1 produces `+Inf` | the 0.6.0 reports describe 0.3.3; resolved at the candidate |
 | `VectorCore040CompatTests.testCosineEdgePolicyMatchesCoreOnGPUAndCPU` | precondition: `CosineDistance` does not return NaN for non-finite coordinates | BH-14 is a real change |
-| `NormalizationParityTests.testRuntimeCompiledLibraryContainsNormalizeKernels` | packaging, section 6 | unrelated |
+| `NormalizationParityTests.testEveryShippedLibraryContainsNormalizeKernels` (the runs recorded here used its earlier name, `testRuntimeCompiledLibraryContainsNormalizeKernels`; `edb97eb` renamed it) | packaging, section 6 | unrelated |
 | `VectorCore040CompatTests.testVectorDNormalizedInputsTakeDotPathWithinCoreTolerance` (final version, run separately with `--filter`) | the `any IndexableVector` witness answers `false` for all 65 vectors while the concrete `Vector<Dim512>.isNormalized` computes the check (`\|‖v‖²−1\|` 0 to 2.4e-7 at 0.3.3); 0 of 64 report normalized, so the dot path is never taken | BH-19 is a real change in witness dispatch, not in the concrete member |
 
 The first version of that test passed at 0.3.3 too, because it read `isNormalized` through the concrete type;

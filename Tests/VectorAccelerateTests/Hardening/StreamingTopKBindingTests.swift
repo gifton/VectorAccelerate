@@ -98,4 +98,90 @@ final class StreamingTopKBindingTests: XCTestCase {
         }
     }
 
+    // MARK: - Refusals before encoding
+    //
+    // `processChunk` refuses a chunk base outside the dataset and a distances buffer shorter than
+    // `queryCount × chunkSize` floats before it encodes anything. Each test asserts the exact reason of its own
+    // refusal, so no other throw satisfies it, and that the state counted no chunk. Each also has a control at
+    // the nearest valid input, so a guard drawn one value too wide fails it as well.
+
+    private static let chunkBaseReason = "Chunk base must be inside the dataset"
+    private static let chunkLengthReason = "Chunk buffer must contain queryCount rows at the configured chunk stride"
+
+    private func assertInvalidInput(
+        _ reason: String, _ label: String, file: StaticString = #filePath, line: UInt = #line,
+        _ operation: () async throws -> Void
+    ) async {
+        do {
+            try await operation()
+            XCTFail("\(label): expected VectorError.invalidInput(\"\(reason)\")", file: file, line: line)
+        } catch let error as VectorError {
+            XCTAssertEqual(error.kind, .invalidData, "\(label): \(error)", file: file, line: line)
+            XCTAssertEqual(error.context.additionalInfo["reason"], reason, "\(label): \(error)", file: file, line: line)
+        } catch {
+            XCTFail("\(label): threw \(error), not VectorError.invalidInput", file: file, line: line)
+        }
+    }
+
+    func testProcessChunkRefusesANegativeChunkBase() async throws {
+        try await ShippedKernelContexts.forEach { context, library in
+            let kernel = try await StreamingTopKKernel(context: context)
+            let state = try await kernel.initializeStreaming(config: .init(queryCount: 2, k: 1,
+                chunkSize: 2, totalVectorCount: 4))
+            let chunk = try KNNBuffers.make([[Float(1), 2], [3, 4]], device: context.device.rawDevice)
+
+            await assertInvalidInput(Self.chunkBaseReason, "\(library), chunk base -1") {
+                try await kernel.processChunk(distances: chunk, state: state, chunkBaseIndex: -1)
+            }
+            XCTAssertEqual(state.chunksProcessed, 0, "\(library): a refused chunk is not counted")
+
+            // Control: 0 is the first valid base.
+            try await kernel.processChunk(distances: chunk, state: state, chunkBaseIndex: 0)
+            XCTAssertEqual(state.chunksProcessed, 1, library)
+        }
+    }
+
+    func testProcessChunkRefusesAChunkBaseAtTheDatasetEnd() async throws {
+        try await ShippedKernelContexts.forEach { context, library in
+            let kernel = try await StreamingTopKKernel(context: context)
+            let total: Int64 = 4
+            let state = try await kernel.initializeStreaming(config: .init(queryCount: 2, k: 1,
+                chunkSize: 2, totalVectorCount: total))
+            let chunk = try KNNBuffers.make([[Float(1), 2], [3, 4]], device: context.device.rawDevice)
+
+            await assertInvalidInput(Self.chunkBaseReason, "\(library), chunk base \(total) of \(total)") {
+                try await kernel.processChunk(distances: chunk, state: state, chunkBaseIndex: total)
+            }
+            XCTAssertEqual(state.chunksProcessed, 0, "\(library): a refused chunk is not counted")
+
+            // Control: `totalVectorCount - 1` is the last valid base, a final chunk of one row.
+            try await kernel.processChunk(distances: chunk, state: state, chunkBaseIndex: total - 1)
+            XCTAssertEqual(state.chunksProcessed, 1, library)
+        }
+    }
+
+    func testProcessChunkRefusesABufferOneFloatShort() async throws {
+        try await ShippedKernelContexts.forEach { context, library in
+            let kernel = try await StreamingTopKKernel(context: context)
+            let device = context.device.rawDevice
+            let queryCount = 2, chunkSize = 3
+            let state = try await kernel.initializeStreaming(config: .init(queryCount: queryCount, k: 1,
+                chunkSize: chunkSize, totalVectorCount: Int64(chunkSize)))
+            let floats = queryCount * chunkSize
+            let short = try KNNBuffers.filled(Float(1), count: floats - 1, device: device)
+            // The fixture is what it is said to be: Metal reports the length asked for, one float short.
+            XCTAssertEqual(short.length, (floats - 1) * MemoryLayout<Float>.stride, library)
+
+            await assertInvalidInput(Self.chunkLengthReason, "\(library), \(floats - 1) floats for \(floats)") {
+                try await kernel.processChunk(distances: short, state: state, chunkBaseIndex: 0)
+            }
+            XCTAssertEqual(state.chunksProcessed, 0, "\(library): a refused chunk is not counted")
+
+            // Control: exactly `queryCount × chunkSize` floats is enough.
+            let exact = try KNNBuffers.filled(Float(1), count: floats, device: device)
+            try await kernel.processChunk(distances: exact, state: state, chunkBaseIndex: 0)
+            XCTAssertEqual(state.chunksProcessed, 1, library)
+        }
+    }
+
 }
