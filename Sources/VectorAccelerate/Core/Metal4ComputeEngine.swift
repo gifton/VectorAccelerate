@@ -468,6 +468,27 @@ public actor Metal4ComputeEngine {
 
     // MARK: - Batch Operations
 
+    static func encodeBatchDistance(
+        dimension: Int,
+        candidateCount: Int,
+        maxThreads: Int,
+        setBytes: (UnsafeRawPointer, Int, Int) -> Void,
+        dispatch: (MTLSize, MTLSize) -> Void
+    ) {
+        guard candidateCount > 0 else { return }
+        var dim = UInt32(dimension)
+        var count = UInt32(candidateCount)
+        setBytes(&dim, MemoryLayout<UInt32>.size, 3)
+        setBytes(&count, MemoryLayout<UInt32>.size, 4)
+
+        // Both distance shaders use only id.x and discard rows beyond numDatabase.
+        let width = min(candidateCount, maxThreads, 256)
+        dispatch(
+            MTLSize(width: (candidateCount + width - 1) / width, height: 1, depth: 1),
+            MTLSize(width: width, height: 1, depth: 1)
+        )
+    }
+
     /// Compute batch distances using argument tables
     public func batchEuclideanDistance(
         query: [Float],
@@ -524,18 +545,11 @@ public actor Metal4ComputeEngine {
                 metal4Table.apply(to: encoder)
             }
 
-            var dim = UInt32(dimension)
-            var count = UInt32(candidateCount)
-            encoder.setBytes(&dim, length: MemoryLayout<UInt32>.size, index: 3)
-            encoder.setBytes(&count, length: MemoryLayout<UInt32>.size, index: 4)
-
-            let threadsPerThreadgroup = MTLSize(width: 16, height: 16, depth: 1)
-            let threadgroupsPerGrid = MTLSize(
-                width: (candidateCount + 15) / 16,
-                height: 1,
-                depth: 1
+            Self.encodeBatchDistance(
+                dimension: dimension, candidateCount: candidateCount,
+                maxThreads: pipeline.maxTotalThreadsPerThreadgroup,
+                setBytes: encoder.setBytes, dispatch: encoder.dispatchThreadgroups
             )
-            encoder.dispatchThreadgroups(threadgroupsPerGrid, threadsPerThreadgroup: threadsPerThreadgroup)
         }
 
         return distancesBuffer.copyData(as: Float.self, count: candidateCount)
@@ -599,18 +613,11 @@ public actor Metal4ComputeEngine {
                 metal4Table.apply(to: encoder)
             }
 
-            var dim = UInt32(dimension)
-            var count = UInt32(candidateCount)
-            encoder.setBytes(&dim, length: MemoryLayout<UInt32>.size, index: 3)
-            encoder.setBytes(&count, length: MemoryLayout<UInt32>.size, index: 4)
-
-            let threadsPerThreadgroup = MTLSize(width: 16, height: 16, depth: 1)
-            let threadgroupsPerGrid = MTLSize(
-                width: (candidateCount + 15) / 16,
-                height: 1,
-                depth: 1
+            Self.encodeBatchDistance(
+                dimension: dimension, candidateCount: candidateCount,
+                maxThreads: pipeline.maxTotalThreadsPerThreadgroup,
+                setBytes: encoder.setBytes, dispatch: encoder.dispatchThreadgroups
             )
-            encoder.dispatchThreadgroups(threadgroupsPerGrid, threadsPerThreadgroup: threadsPerThreadgroup)
         }
 
         return distancesBuffer.copyData(as: Float.self, count: candidateCount)
@@ -673,18 +680,11 @@ public actor Metal4ComputeEngine {
                 metal4Table.apply(to: encoder)
             }
 
-            var dim = UInt32(dimension)
-            var count = UInt32(candidateCount)
-            encoder.setBytes(&dim, length: MemoryLayout<UInt32>.size, index: 3)
-            encoder.setBytes(&count, length: MemoryLayout<UInt32>.size, index: 4)
-
-            let threadsPerThreadgroup = MTLSize(width: 16, height: 16, depth: 1)
-            let threadgroupsPerGrid = MTLSize(
-                width: (candidateCount + 15) / 16,
-                height: 1,
-                depth: 1
+            Self.encodeBatchDistance(
+                dimension: dimension, candidateCount: candidateCount,
+                maxThreads: distancePipeline.maxTotalThreadsPerThreadgroup,
+                setBytes: encoder.setBytes, dispatch: encoder.dispatchThreadgroups
             )
-            encoder.dispatchThreadgroups(threadgroupsPerGrid, threadsPerThreadgroup: threadsPerThreadgroup)
 
             // Barrier before selection
             encoder.memoryBarrier(scope: .buffers)
@@ -958,18 +958,11 @@ public extension Metal4ComputeEngine {
                 metal4Table.apply(to: encoder)
             }
 
-            var dim = UInt32(dimension)
-            var count = UInt32(candidateCount)
-            encoder.setBytes(&dim, length: MemoryLayout<UInt32>.size, index: 3)
-            encoder.setBytes(&count, length: MemoryLayout<UInt32>.size, index: 4)
-
-            let threadsPerThreadgroup = MTLSize(width: 16, height: 16, depth: 1)
-            let threadgroupsPerGrid = MTLSize(
-                width: (candidateCount + 15) / 16,
-                height: 1,
-                depth: 1
+            Self.encodeBatchDistance(
+                dimension: dimension, candidateCount: candidateCount,
+                maxThreads: pipeline.maxTotalThreadsPerThreadgroup,
+                setBytes: encoder.setBytes, dispatch: encoder.dispatchThreadgroups
             )
-            encoder.dispatchThreadgroups(threadgroupsPerGrid, threadsPerThreadgroup: threadsPerThreadgroup)
         }
     }
 
@@ -998,18 +991,11 @@ public extension Metal4ComputeEngine {
                 metal4Table.apply(to: encoder)
             }
 
-            var dim = UInt32(dimension)
-            var count = UInt32(candidateCount)
-            encoder.setBytes(&dim, length: MemoryLayout<UInt32>.size, index: 3)
-            encoder.setBytes(&count, length: MemoryLayout<UInt32>.size, index: 4)
-
-            let threadsPerThreadgroup = MTLSize(width: 16, height: 16, depth: 1)
-            let threadgroupsPerGrid = MTLSize(
-                width: (candidateCount + 15) / 16,
-                height: 1,
-                depth: 1
+            Self.encodeBatchDistance(
+                dimension: dimension, candidateCount: candidateCount,
+                maxThreads: pipeline.maxTotalThreadsPerThreadgroup,
+                setBytes: encoder.setBytes, dispatch: encoder.dispatchThreadgroups
             )
-            encoder.dispatchThreadgroups(threadgroupsPerGrid, threadsPerThreadgroup: threadsPerThreadgroup)
         }
     }
 

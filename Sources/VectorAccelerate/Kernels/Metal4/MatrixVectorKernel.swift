@@ -172,6 +172,23 @@ public final class MatrixVectorKernel: @unchecked Sendable, Metal4Kernel {
 
     // MARK: - Encode API
 
+    static func bindDimensions(
+        _ parameters: MatrixVectorParameters,
+        useSIMD: Bool,
+        setBytes: (UnsafeRawPointer, Int, Int) -> Void
+    ) {
+        if useSIMD {
+            var dims = SIMD2<UInt32>(parameters.rows, parameters.columns)
+            setBytes(&dims, MemoryLayout<SIMD2<UInt32>>.size, 3)
+        } else {
+            // matrixVectorMultiply takes two separate uint arguments.
+            var rows = parameters.rows
+            var columns = parameters.columns
+            setBytes(&rows, MemoryLayout<UInt32>.size, 3)
+            setBytes(&columns, MemoryLayout<UInt32>.size, 4)
+        }
+    }
+
     /// Encode matrix-vector multiplication into an existing encoder.
     @discardableResult
     public func encode(
@@ -192,8 +209,7 @@ public final class MatrixVectorKernel: @unchecked Sendable, Metal4Kernel {
         encoder.setBuffer(vector, offset: 0, index: 1)
         encoder.setBuffer(output, offset: 0, index: 2)
 
-        var dims = SIMD2<UInt32>(parameters.rows, parameters.columns)
-        encoder.setBytes(&dims, length: MemoryLayout<SIMD2<UInt32>>.size, index: 3)
+        Self.bindDimensions(parameters, useSIMD: useSIMD, setBytes: encoder.setBytes)
 
         let outputLength = parameters.transpose == 1 ? Int(parameters.columns) : Int(parameters.rows)
         let threadgroupSize: MTLSize
