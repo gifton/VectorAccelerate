@@ -122,14 +122,11 @@ public final class KMeansPipeline: @unchecked Sendable {
         // Create vector buffer
         let flatVectors = vectors.flatMap { $0 }
         let vectorToken = try await context.getBuffer(for: flatVectors)
+        defer { withExtendedLifetime(vectorToken) {} }
         let vectorBuffer = vectorToken.buffer
         vectorBuffer.label = "KMeansPipeline.vectors"
 
-        // Initialize centroids
-        var centroidBuffer: any MTLBuffer
-        // Keep centroid token alive as long as centroidBuffer is used
-        var centroidToken: BufferToken? = nil
-        
+        let initialToken: BufferToken
         if let initial = initialCentroids {
             guard initial.count == configuration.numClusters else {
                 throw IndexError.invalidInput(
@@ -137,48 +134,96 @@ public final class KMeansPipeline: @unchecked Sendable {
                 )
             }
             let currentCentroids = initial.flatMap { $0 }
-            let bufferToken = try await context.getBuffer(for: currentCentroids)
-            let buffer = bufferToken.buffer
-            buffer.label = "KMeansPipeline.centroids"
-            centroidToken = bufferToken
-            centroidBuffer = buffer
+            initialToken = try await context.getBuffer(for: currentCentroids)
         } else {
-            // Use GPU-accelerated K-means++ initialization
-            centroidBuffer = try await kMeansPlusPlusKernel.selectCentroidsBuffer(
-                from: vectorBuffer,
-                numVectors: numVectors,
-                dimension: dimension,
-                k: configuration.numClusters
-            )
-            centroidBuffer.label = "KMeansPipeline.centroids"
+            initialToken = try await kMeansPlusPlusKernel.seed(
+                from: vectorBuffer, numVectors: numVectors, dimension: dimension, k: configuration.numClusters
+            ).centroids
         }
+        initialToken.buffer.label = "KMeansPipeline.centroids"
+        return try await iterate(
+            vectorBuffer: vectorBuffer, numVectors: numVectors, startTime: startTime,
+            initialCentroids: initialToken.buffer, initialToken: initialToken
+        )
+    }
+
+    /// Fit K-Means to vectors in a buffer.
+    ///
+    /// - Parameters:
+    ///   - vectors: Vector buffer [numVectors × dimension]
+    ///   - numVectors: Number of vectors
+    ///   - initialCentroids: Optional initial centroid buffer
+    /// - Returns: K-Means result
+    public func fit(
+        vectors: any MTLBuffer,
+        numVectors: Int,
+        initialCentroids: (any MTLBuffer)? = nil
+    ) async throws -> KMeansResult {
+        let startTime = CACurrentMediaTime()
+        let dimension = configuration.dimension
+        let numClusters = configuration.numClusters
+
+        if let initial = initialCentroids {
+            return try await iterate(
+                vectorBuffer: vectors, numVectors: numVectors, startTime: startTime,
+                initialCentroids: initial, initialToken: nil
+            )
+        }
+        let seed = try await kMeansPlusPlusKernel.seed(
+            from: vectors, numVectors: numVectors, dimension: dimension, k: numClusters
+        ).centroids
+        seed.buffer.label = "KMeansPipeline.centroids"
+        return try await iterate(
+            vectorBuffer: vectors, numVectors: numVectors, startTime: startTime,
+            initialCentroids: seed.buffer, initialToken: seed
+        )
+    }
+
+    /// Both overloads transfer the current owners into the same result. A caller-supplied
+    /// raw starting buffer has no pipeline-owned lease.
+    private func iterate(
+        vectorBuffer: any MTLBuffer,
+        numVectors: Int,
+        startTime: CFTimeInterval,
+        initialCentroids: any MTLBuffer,
+        initialToken: BufferToken?
+    ) async throws -> KMeansResult {
+        let dimension = configuration.dimension
+        var centroidBuffer = initialCentroids
+        var centroidToken = initialToken
 
         // Iteration tracking
         var iterationTimings: [KMeansIterationTiming] = []
         var converged = false
         var iteration = 0
         var assignmentResult: KMeansAssignmentResult?
-        var countsBuffer: (any MTLBuffer)?
         var countsToken: BufferToken? = nil
 
         // Main iteration loop
         while iteration < configuration.maxIterations && !converged {
+            // Replacing the current token must not shorten the old lease across
+            // assignment, update or the convergence read of the previous centroids.
+            let previousToken = centroidToken
+            defer { withExtendedLifetime(previousToken) {} }
+
             // Step 1: Assignment
             let assignStart = CACurrentMediaTime()
-            assignmentResult = try await assignKernel.assign(
+            let assignment = try await assignKernel.assign(
                 vectors: vectorBuffer,
                 centroids: centroidBuffer,
                 numVectors: numVectors,
                 numCentroids: configuration.numClusters,
                 dimension: dimension
             )
+            assignmentResult = assignment
+            defer { withExtendedLifetime(assignment) {} }
             let assignTime = CACurrentMediaTime() - assignStart
 
             // Step 2: Update centroids
             let updateStart = CACurrentMediaTime()
             let (newCentroidToken, newCountsToken, emptyClusters) = try await updateKernel.update(
                 vectors: vectorBuffer,
-                assignments: assignmentResult!.assignments,
+                assignments: assignment.assignments,
                 currentCentroids: centroidBuffer,
                 numVectors: numVectors,
                 numCentroids: configuration.numClusters,
@@ -191,8 +236,8 @@ public final class KMeansPipeline: @unchecked Sendable {
                 _ = updateKernel.handleEmptyClusters(
                     centroids: newCentroidToken.buffer,
                     vectors: vectorBuffer,
-                    assignments: assignmentResult!.assignments,
-                    distances: assignmentResult!.distances,
+                    assignments: assignment.assignments,
+                    distances: assignment.distances,
                     counts: newCountsToken.buffer,
                     numVectors: numVectors,
                     numCentroids: configuration.numClusters,
@@ -228,7 +273,6 @@ public final class KMeansPipeline: @unchecked Sendable {
             centroidToken = newCentroidToken
             centroidBuffer = newCentroidToken.buffer
             countsToken = newCountsToken
-            countsBuffer = newCountsToken.buffer
             iteration += 1
         }
 
@@ -244,16 +288,15 @@ public final class KMeansPipeline: @unchecked Sendable {
         }
 
         // Ensure we have counts
-        if countsBuffer == nil {
-            let token = try await assignKernel.computeClusterCounts(
+        if countsToken == nil {
+            countsToken = try await assignKernel.computeClusterCounts(
                 assignments: assignmentResult!.assignments,
                 numVectors: numVectors,
                 numCentroids: configuration.numClusters
             )
-            countsToken = token
-            countsBuffer = token.buffer
         }
 
+        defer { withExtendedLifetime(assignmentResult) {} }
         let totalTime = CACurrentMediaTime() - startTime
         let inertia = convergenceKernel.computeInertia(
             distances: assignmentResult!.distances,
@@ -266,7 +309,7 @@ public final class KMeansPipeline: @unchecked Sendable {
             assignmentsToken: assignmentResult!.assignmentsToken,
             assignmentsBuffer: assignmentResult!.assignments,
             clusterCountsToken: countsToken,
-            clusterCountsBuffer: countsBuffer!,
+            clusterCountsBuffer: countsToken!.buffer,
             numClusters: configuration.numClusters,
             numVectors: numVectors,
             dimension: dimension,
@@ -277,151 +320,4 @@ public final class KMeansPipeline: @unchecked Sendable {
             iterationTimings: configuration.enableProfiling ? iterationTimings : nil
         )
     }
-
-    /// Fit K-Means to vectors in a buffer.
-    ///
-    /// - Parameters:
-    ///   - vectors: Vector buffer [numVectors × dimension]
-    ///   - numVectors: Number of vectors
-    ///   - initialCentroids: Optional initial centroid buffer
-    /// - Returns: K-Means result
-    public func fit(
-        vectors: any MTLBuffer,
-        numVectors: Int,
-        initialCentroids: (any MTLBuffer)? = nil
-    ) async throws -> KMeansResult {
-        let startTime = CACurrentMediaTime()
-        let dimension = configuration.dimension
-        let numClusters = configuration.numClusters
-
-        // Get or create initial centroids
-        var centroidBuffer: any MTLBuffer
-        if let initial = initialCentroids {
-            centroidBuffer = initial
-        } else {
-            // Use GPU-accelerated K-means++ initialization
-            centroidBuffer = try await kMeansPlusPlusKernel.selectCentroidsBuffer(
-                from: vectors,
-                numVectors: numVectors,
-                dimension: dimension,
-                k: numClusters
-            )
-            centroidBuffer.label = "KMeansPipeline.centroids"
-        }
-
-        // Iteration loop
-        var iterationTimings: [KMeansIterationTiming] = []
-        var converged = false
-        var iteration = 0
-        var assignmentResult: KMeansAssignmentResult?
-        var countsBuffer: (any MTLBuffer)?
-
-        while iteration < configuration.maxIterations && !converged {
-            // Assignment
-            let assignStart = CACurrentMediaTime()
-            assignmentResult = try await assignKernel.assign(
-                vectors: vectors,
-                centroids: centroidBuffer,
-                numVectors: numVectors,
-                numCentroids: numClusters,
-                dimension: dimension
-            )
-            let assignTime = CACurrentMediaTime() - assignStart
-
-            // Update
-            let updateStart = CACurrentMediaTime()
-            let (newCentroidToken, newCountsToken, emptyClusters) = try await updateKernel.update(
-                vectors: vectors,
-                assignments: assignmentResult!.assignments,
-                currentCentroids: centroidBuffer,
-                numVectors: numVectors,
-                numCentroids: numClusters,
-                dimension: dimension
-            )
-            let updateTime = CACurrentMediaTime() - updateStart
-
-            if emptyClusters > 0 {
-                _ = updateKernel.handleEmptyClusters(
-                    centroids: newCentroidToken.buffer,
-                    vectors: vectors,
-                    assignments: assignmentResult!.assignments,
-                    distances: assignmentResult!.distances,
-                    counts: newCountsToken.buffer,
-                    numVectors: numVectors,
-                    numCentroids: numClusters,
-                    dimension: dimension
-                )
-            }
-
-            // Convergence
-            let convStart = CACurrentMediaTime()
-            let convResult = try await convergenceKernel.checkConvergence(
-                oldCentroids: centroidBuffer,
-                newCentroids: newCentroidToken.buffer,
-                numCentroids: numClusters,
-                dimension: dimension,
-                threshold: configuration.convergenceThreshold
-            )
-            let convTime = CACurrentMediaTime() - convStart
-
-            converged = convResult.converged
-
-            if configuration.enableProfiling {
-                iterationTimings.append(KMeansIterationTiming(
-                    iteration: iteration,
-                    assignmentTime: assignTime,
-                    updateTime: updateTime,
-                    convergenceTime: convTime,
-                    centroidMovement: convResult.maxMovement
-                ))
-            }
-
-            centroidBuffer = newCentroidToken.buffer
-            countsBuffer = newCountsToken.buffer
-            iteration += 1
-        }
-
-        if assignmentResult == nil {
-            assignmentResult = try await assignKernel.assign(
-                vectors: vectors,
-                centroids: centroidBuffer,
-                numVectors: numVectors,
-                numCentroids: numClusters,
-                dimension: dimension
-            )
-        }
-
-        if countsBuffer == nil {
-            let countsToken = try await assignKernel.computeClusterCounts(
-                assignments: assignmentResult!.assignments,
-                numVectors: numVectors,
-                numCentroids: numClusters
-            )
-            countsBuffer = countsToken.buffer
-        }
-
-        let totalTime = CACurrentMediaTime() - startTime
-        let inertia = convergenceKernel.computeInertia(
-            distances: assignmentResult!.distances,
-            numVectors: numVectors
-        )
-
-        return KMeansResult(
-            centroidsToken: nil,
-            centroidsBuffer: centroidBuffer,
-            assignmentsToken: nil,
-            assignmentsBuffer: assignmentResult!.assignments,
-            clusterCountsToken: nil,
-            clusterCountsBuffer: countsBuffer!,
-            numClusters: numClusters,
-            numVectors: numVectors,
-            dimension: dimension,
-            iterations: iteration,
-            converged: converged,
-            inertia: inertia,
-            executionTime: totalTime,
-            iterationTimings: configuration.enableProfiling ? iterationTimings : nil
-        )
-    }
-
 }
