@@ -186,16 +186,16 @@ public final class KMeansAssignKernel: @unchecked Sendable, Metal4Kernel {
         assignmentsToken.keepAlive(until: commandBuffer)
         distancesToken.keepAlive(until: commandBuffer)
 
-        await commandBuffer.commitAndWait()
+        return try await commandBuffer.commitAndWait(readback: {
+            let executionTime = CACurrentMediaTime() - startTime
 
-        let executionTime = CACurrentMediaTime() - startTime
-
-        return KMeansAssignmentResult(
-            assignmentsToken: assignmentsToken,
-            distancesToken: distancesToken,
-            numVectors: numVectors,
-            executionTime: executionTime
-        )
+            return KMeansAssignmentResult(
+                assignmentsToken: assignmentsToken,
+                distancesToken: distancesToken,
+                numVectors: numVectors,
+                executionTime: executionTime
+            )
+        })
     }
 
     // MARK: - Fallback FusedL2TopK Assignment
@@ -260,6 +260,7 @@ public final class KMeansAssignKernel: @unchecked Sendable, Metal4Kernel {
         
         let flatCentroids = centroids.flatMap { $0 }
         let centroidToken = try await context.getBuffer(for: flatCentroids)
+        defer { withExtendedLifetime((vectorToken, centroidToken)) {} }
 
         let result = try await assign(
             vectors: vectorToken.buffer,
@@ -269,6 +270,7 @@ public final class KMeansAssignKernel: @unchecked Sendable, Metal4Kernel {
             dimension: dimension
         )
 
+        defer { withExtendedLifetime(result) {} }
         let assignPtr = result.assignments.contents().bindMemory(to: UInt32.self, capacity: vectors.count)
         let distPtr = result.distances.contents().bindMemory(to: Float.self, capacity: vectors.count)
 

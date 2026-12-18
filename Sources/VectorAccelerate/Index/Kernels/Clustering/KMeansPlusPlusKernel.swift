@@ -97,6 +97,17 @@ public final class KMeansPlusPlusKernel: @unchecked Sendable, Metal4Kernel {
         dimension: Int,
         k: Int
     ) async throws -> [Int] {
+        try await seed(from: vectors, numVectors: numVectors, dimension: dimension, k: k).indices
+    }
+
+    /// The pipeline consumes the populated lease directly. Only the public raw-buffer
+    /// entry needs an independent copy.
+    func seed(
+        from vectors: any MTLBuffer,
+        numVectors: Int,
+        dimension: Int,
+        k: Int
+    ) async throws -> (indices: [Int], centroids: BufferToken) {
         guard numVectors >= k else {
             throw IndexError.invalidInput(
                 message: "Not enough vectors (\(numVectors)) for \(k) clusters"
@@ -124,6 +135,7 @@ public final class KMeansPlusPlusKernel: @unchecked Sendable, Metal4Kernel {
         // Buffer for min distances [numVectors]
         let distanceBufferSize = numVectors * MemoryLayout<Float>.size
         let distanceToken = try await context.getBuffer(size: distanceBufferSize)
+        defer { withExtendedLifetime((centroidToken, distanceToken)) {} }
         let distanceBuffer = distanceToken.buffer
         distanceBuffer.label = "KMeansPlusPlus.minDistances"
 
@@ -199,7 +211,7 @@ public final class KMeansPlusPlusKernel: @unchecked Sendable, Metal4Kernel {
             }
         }
 
-        return selectedIndices
+        return (selectedIndices, centroidToken)
     }
 
     /// Select K centroids and return them as a buffer.
@@ -209,38 +221,27 @@ public final class KMeansPlusPlusKernel: @unchecked Sendable, Metal4Kernel {
     ///   - numVectors: Number of vectors
     ///   - dimension: Vector dimension
     ///   - k: Number of centroids to select
-    /// - Returns: Buffer containing selected centroids [k × dimension]
+    /// - Returns: Independently owned buffer containing selected centroids [k × dimension]
     public func selectCentroidsBuffer(
         from vectors: any MTLBuffer,
         numVectors: Int,
         dimension: Int,
         k: Int
     ) async throws -> any MTLBuffer {
-        let indices = try await selectCentroids(
+        let selected = try await seed(
             from: vectors,
             numVectors: numVectors,
             dimension: dimension,
             k: k
         )
-
-        let bufferSize = k * dimension * MemoryLayout<Float>.size
-
-        let centroidToken = try await context.getBuffer(size: bufferSize)
-        let centroidBuffer = centroidToken.buffer
-        centroidBuffer.label = "KMeansPlusPlus.centroids"
-
-        let vectorsPtr = vectors.contents().bindMemory(to: Float.self, capacity: numVectors * dimension)
-        let centroidsPtr = centroidBuffer.contents().bindMemory(to: Float.self, capacity: k * dimension)
-
-        for (i, idx) in indices.enumerated() {
-            let srcOffset = idx * dimension
-            let dstOffset = i * dimension
-            for d in 0..<dimension {
-                centroidsPtr[dstOffset + d] = vectorsPtr[srcOffset + d]
-            }
+        // A bare MTLBuffer cannot carry a pool lease. Copy only the K × D selected
+        // components (the backing bucket can be larger).
+        return try withExtendedLifetime(selected.centroids) { token in
+            try context.device.rawDevice.makeBufferChecked(
+                bytes: token.buffer.contents(), length: k * dimension * MemoryLayout<Float>.size,
+                options: .storageModeShared, label: "KMeansPlusPlus.centroids"
+            )
         }
-
-        return centroidBuffer
     }
 
     // MARK: - Private Methods

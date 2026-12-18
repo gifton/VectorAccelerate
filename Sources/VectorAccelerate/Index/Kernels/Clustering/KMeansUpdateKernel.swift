@@ -158,19 +158,19 @@ public final class KMeansUpdateKernel: @unchecked Sendable, Metal4Kernel {
         newCentroidsToken.keepAlive(until: commandBuffer)
         
         // Wait for completion
-        await commandBuffer.commitAndWait()
-        
-        // 3. Post-Process (Empty Clusters & Read Counts)
-        let countsPtr = clusterCountsToken.buffer.contents().bindMemory(to: UInt32.self, capacity: numCentroids)
-        var emptyClusters = 0
-        for i in 0..<numCentroids {
-            if countsPtr[i] == 0 {
-                emptyClusters += 1
-                // Empty cluster logic: HandleEmptyClusters will be called by pipeline if needed
+        return try await commandBuffer.commitAndWait(readback: {
+            // 3. Post-Process (Empty Clusters & Read Counts)
+            let countsPtr = clusterCountsToken.buffer.contents().bindMemory(to: UInt32.self, capacity: numCentroids)
+            var emptyClusters = 0
+            for i in 0..<numCentroids {
+                if countsPtr[i] == 0 {
+                    emptyClusters += 1
+                    // Empty cluster logic: HandleEmptyClusters will be called by pipeline if needed
+                }
             }
-        }
-        
-        return (centroidsToken: newCentroidsToken, countsToken: clusterCountsToken, emptyClusters: emptyClusters)
+
+            return (centroidsToken: newCentroidsToken, countsToken: clusterCountsToken, emptyClusters: emptyClusters)
+        })
     }
 
     // MARK: - Legacy / Helper Methods
@@ -191,6 +191,7 @@ public final class KMeansUpdateKernel: @unchecked Sendable, Metal4Kernel {
         let vToken = try await context.getBuffer(for: flatVectors)
         let aToken = try await context.getBuffer(for: assignments.map { UInt32($0) })
         let cToken = try await context.getBuffer(for: currentCentroids.flatMap { $0 })
+        defer { withExtendedLifetime((vToken, aToken, cToken)) {} }
         
         let result = try await update(
             vectors: vToken.buffer,
@@ -202,6 +203,7 @@ public final class KMeansUpdateKernel: @unchecked Sendable, Metal4Kernel {
         )
         
         // Extract results
+        defer { withExtendedLifetime(result) {} }
         let centroidsBuffer = result.centroidsToken.buffer
         let countsBuffer = result.countsToken.buffer
         

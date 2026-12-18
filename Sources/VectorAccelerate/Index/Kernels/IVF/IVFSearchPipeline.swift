@@ -369,6 +369,8 @@ public final class IVFSearchPipeline: @unchecked Sendable {
         coarseListIndices.label = "IVFSearchPipeline.coarseListIndices"
 
         let coarseListDistancesToken = try await context.getBuffer(size: coarseDistancesSize)
+        // Cover both dispatch paths and the optional host reads after list search.
+        defer { withExtendedLifetime((queryToken, coarseListIndicesToken, coarseListDistancesToken)) {} }
         let coarseListDistances = coarseListDistancesToken.buffer
         coarseListDistances.label = "IVFSearchPipeline.coarseListDistances"
 

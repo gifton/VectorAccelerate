@@ -375,10 +375,7 @@ public actor Metal4Context: AccelerationProvider {
         // Submit via queue (Metal 4 pattern)
         // In Metal 4: commandQueue.commit([commandBuffer])
         if Self.auditTraceGPUSubmits { print("[VA_AUDIT] gpu-submit") }
-        await commandBuffer.commitAndWait()
-        if let error = commandBuffer.error {
-            throw VectorError.computeFailed(reason: error.localizedDescription)
-        }
+        let completed = try await commandBuffer.commitAndWait(readback: { result })
 
         if configuration.enableProfiling {
             let elapsed = ContinuousClock.now - profilingStart
@@ -386,7 +383,7 @@ public actor Metal4Context: AccelerationProvider {
             computeOperationCount += 1
         }
 
-        return result
+        return completed
     }
 
     /// Execute and wait for GPU completion
@@ -474,11 +471,8 @@ public actor Metal4Context: AccelerationProvider {
             computeOperationCount += 1
         }
 
-        // Check for errors
-        if let error = commandBuffer.error {
-            throw VectorError.computeFailed(reason: error.localizedDescription)
-        }
-        try Task.checkCancellation()
+        try CommandCompletion(status: commandBuffer.status, error: commandBuffer.error)
+            .validate(checkCancellation: true)
     }
 
     /// Execute a blit operation and wait for GPU completion
@@ -545,10 +539,8 @@ public actor Metal4Context: AccelerationProvider {
             _lastGPUTiming = nil
         }
 
-        if let error = commandBuffer.error {
-            throw VectorError.computeFailed(reason: error.localizedDescription)
-        }
-        try Task.checkCancellation()
+        try CommandCompletion(status: commandBuffer.status, error: commandBuffer.error)
+            .validate(checkCancellation: true)
     }
 
     // MARK: - Buffer Management
