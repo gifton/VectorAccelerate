@@ -140,10 +140,11 @@ public final class KMeansPipeline: @unchecked Sendable {
                 from: vectorBuffer, numVectors: numVectors, dimension: dimension, k: configuration.numClusters
             ).centroids
         }
-        initialToken.buffer.label = "KMeansPipeline.centroids"
+        let initialBuffer = initialToken.buffer
+        initialBuffer.label = "KMeansPipeline.centroids"
         return try await iterate(
             vectorBuffer: vectorBuffer, numVectors: numVectors, startTime: startTime,
-            initialCentroids: initialToken.buffer, initialToken: initialToken
+            initialCentroids: initialBuffer, initialToken: consume initialToken
         )
     }
 
@@ -172,10 +173,11 @@ public final class KMeansPipeline: @unchecked Sendable {
         let seed = try await kMeansPlusPlusKernel.seed(
             from: vectors, numVectors: numVectors, dimension: dimension, k: numClusters
         ).centroids
-        seed.buffer.label = "KMeansPipeline.centroids"
+        let initialBuffer = seed.buffer
+        initialBuffer.label = "KMeansPipeline.centroids"
         return try await iterate(
             vectorBuffer: vectors, numVectors: numVectors, startTime: startTime,
-            initialCentroids: seed.buffer, initialToken: seed
+            initialCentroids: initialBuffer, initialToken: consume seed
         )
     }
 
@@ -186,11 +188,11 @@ public final class KMeansPipeline: @unchecked Sendable {
         numVectors: Int,
         startTime: CFTimeInterval,
         initialCentroids: any MTLBuffer,
-        initialToken: BufferToken?
+        initialToken: consuming BufferToken?
     ) async throws -> KMeansResult {
         let dimension = configuration.dimension
         var centroidBuffer = initialCentroids
-        var centroidToken = initialToken
+        var centroidToken = consume initialToken
 
         // Iteration tracking
         var iterationTimings: [KMeansIterationTiming] = []
