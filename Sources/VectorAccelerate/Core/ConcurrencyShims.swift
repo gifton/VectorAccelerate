@@ -9,6 +9,8 @@
 //
 
 @preconcurrency import Metal
+import Synchronization
+import VectorCore
 #if canImport(MetalKit)
 import MetalKit
 #endif
@@ -42,6 +44,7 @@ public extension MTLCommandBuffer {
 
     /// Commits the command buffer and waits for GPU completion.
     /// The completion handler is registered BEFORE commit to avoid race conditions.
+    /// This wait alone does not report failure. Check the command error before using outputs.
     func commitAndWait() async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             self.addCompletedHandler { _ in
@@ -49,6 +52,56 @@ public extension MTLCommandBuffer {
             }
             self.commit()
         }
+    }
+}
+
+struct CommandCompletion: Sendable {
+    let status: MTLCommandBufferStatus
+    let error: (any Error)?
+
+    typealias Handler = @Sendable (CommandCompletion) -> Void
+
+    /// The event waits check cancellation after command failure. Value-returning waits
+    /// preserve their original cancellation policy (CommandPublicationTests).
+    func validate(checkCancellation: Bool) throws {
+        if let error {
+            throw VectorError.computeFailed(reason: error.localizedDescription)
+        }
+        guard status == .completed else {
+            throw VectorError.computeFailed(reason: "Unexpected command buffer status \(status.rawValue)")
+        }
+        if checkCancellation { try Task.checkCancellation() }
+    }
+
+    /// Register and submit synchronously. Only completion can release the waiter, even
+    /// after cancellation. Read back on the awaiting task, outside the callback and lock.
+    static func submit<Value>(
+        _ submit: (@escaping Handler) -> Void,
+        readback: () -> Value
+    ) async throws -> Value {
+        let completion: CommandCompletion = await withCheckedContinuation { continuation in
+            let pending = Mutex<CheckedContinuation<CommandCompletion, Never>?>(continuation)
+            submit { outcome in
+                let waiter = pending.withLock { current in
+                    defer { current = nil }
+                    return current
+                }
+                waiter?.resume(returning: outcome)
+            }
+        }
+        try completion.validate(checkCancellation: false)
+        return readback()
+    }
+}
+
+extension MTLCommandBuffer {
+    func commitAndWait<Value>(readback: () -> Value) async throws -> Value {
+        try await CommandCompletion.submit({ notify in
+            addCompletedHandler { buffer in
+                notify(CommandCompletion(status: buffer.status, error: buffer.error))
+            }
+            commit()
+        }, readback: readback)
     }
 }
 

@@ -729,26 +729,26 @@ public final class LearnedDistanceKernel: @unchecked Sendable, Metal4Kernel {
         }
 
         // Wait for completion
-        await commandBuffer.commitAndWait()
+        return try await commandBuffer.commitAndWait(readback: {
+            // Extract results
+            let outputPointer = outputBuffer.contents().bindMemory(
+                to: Float.self,
+                capacity: numVectors * outputDim
+            )
 
-        // Extract results
-        let outputPointer = outputBuffer.contents().bindMemory(
-            to: Float.self,
-            capacity: numVectors * outputDim
-        )
-
-        var results: [[Float]] = []
-        results.reserveCapacity(numVectors)
-        for i in 0..<numVectors {
-            var row: [Float] = []
-            row.reserveCapacity(outputDim)
-            for j in 0..<outputDim {
-                row.append(outputPointer[i * outputDim + j])
+            var results: [[Float]] = []
+            results.reserveCapacity(numVectors)
+            for i in 0..<numVectors {
+                var row: [Float] = []
+                row.reserveCapacity(outputDim)
+                for j in 0..<outputDim {
+                    row.append(outputPointer[i * outputDim + j])
+                }
+                results.append(row)
             }
-            results.append(row)
-        }
 
-        return results
+            return results
+        })
     }
 
     // MARK: - Statistics

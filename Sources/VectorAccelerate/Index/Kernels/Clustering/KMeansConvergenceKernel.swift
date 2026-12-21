@@ -155,6 +155,7 @@ public final class KMeansConvergenceKernel: @unchecked Sendable, Metal4Kernel {
 
         let flatNew = newCentroids.flatMap { $0 }
         let newToken = try await context.getBuffer(for: flatNew)
+        defer { withExtendedLifetime((oldToken, newToken)) {} }
         let newBuffer = newToken.buffer
 
         let result = try await checkConvergence(
