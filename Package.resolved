@@ -1,13 +1,13 @@
 {
-  "originHash" : "012d559ecd2150e8b2ec07d0e91d43cacd0af5ce89ad6e498c230dfc8f15e4af",
+  "originHash" : "3423966b0932f8edbb668fb41760dfffc028bd5adcd3566ab6d26cce7f62700a",
   "pins" : [
     {
       "identity" : "metalcompilerplugin",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/schwa/MetalCompilerPlugin",
       "state" : {
-        "revision" : "9c11db3648fa4e4f02bd4918c4b7db3472a73c64",
-        "version" : "0.1.6"
+        "revision" : "59c1aaf1dfa3183988decd9b9e49686f5d1c36c1",
+        "version" : "0.4.2"
       }
     },
     {
